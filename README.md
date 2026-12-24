@@ -1,5 +1,7 @@
 # HakiOS — Darwin 27.2 (iOS 27.2) on Xiaomi Redmi Turbo 4 Pro / POCO F7 (`onyx`)
 
+**English** · [Русский](README.ru.md)
+
 > **Announcement:** Full source tree, device package, and build instructions are coming soon.
 > This repository tracks the ongoing port of **Darwin 27.2 (`xnu-12377.121.6`, build `24B119`)** to **Xiaomi Redmi Turbo 4 Pro / POCO F7 (`onyx`, Qualcomm Snapdragon 8s Gen 4 / SM8735)** via **HakiOS**.
 
