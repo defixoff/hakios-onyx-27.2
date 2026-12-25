@@ -9,11 +9,11 @@
 
 ## Overview
 
-**HakiOS for `onyx`** boots Apple's XNU kernel (`12377.121.6`) and a Darwin 27.2 / iOS 27.2 userland directly on the Redmi Turbo 4 Pro / POCO F7 hardware — **100% from RAM**.
+**HakiOS for `onyx`** boots Apple's XNU kernel (`12377.121.6`) and a Darwin 27.2 / iOS 27.2 userland directly on the Redmi Turbo 4 Pro / POCO F7 hardware — either **100% from RAM** or via **UFS flash dual boot**.
 
-- **Non-destructive (RAM-only):** Launched via `fastboot boot`; nothing is written to UFS flash. A reboot immediately returns the phone to Android.
+- **RAM-only & UFS Dual Boot:** Supports both non-destructive `fastboot boot` (nothing written to flash) and standalone one-shot `boot_b` dual boot on UFS with a persistent 58 GiB APFS `/private/var` volume and automatic return to Android on reboot.
 - **Hardware-accelerated 120 Hz UI:** Full Metal-over-Vulkan (`metal2vulkan` v2 + Mesa Turnip `arm64e PAC00` with on-chip GMEM) on **Adreno 825**, paired with **APPS SMMU Direct Scanout** on DPU v10, with clean **Control Center** and **Liquid Glass** rendering.
-- **Daily-usable test baseline:** **~28 s boot**, **up to 120–122 FPS** peak (`87.21 FPS` weighted moving average in the 180 s benchmark), **0 kernel panics**, **0 `SIGBUS`**, **0 UI crashes**, plus working **Wi-Fi 7**, **Bluetooth**, **stereo speakers & app audio**, **haptics (`AW86927`)**, **battery**, **brightness**, **flashlight**, **Dynamic Island**, and **`.ipa` app installation**.
+- **Daily-usable test baseline:** **~28 s boot**, **up to 120–122 FPS** peak (`87.21 FPS` weighted moving average in the 180 s benchmark), **0 kernel panics**, **0 `SIGBUS`**, **0 UI crashes**, plus working **Wi-Fi 7**, **Bluetooth**, **stereo speakers & app audio**, **haptics (`AW86927`)**, **battery**, **brightness**, **flashlight**, **Dynamic Island**, **UFS storage & dual boot**, and **`.ipa` app installation**.
 
 ### Boot Chain
 
@@ -64,7 +64,7 @@ ABL (fastboot boot onyx-boot.img)
 | **Cameras** | 🚧 In Progress | **Next focus:** SM8735 `cam8=1` verified (8/8 VRM power rails via `cmd-db` + CCI0 M1 GPIOs mapped); `cam8=2` sensor power-up, MCLK, I2C EEPROM/Chip ID probe & CSI/ISP bring-up next |
 | **Microphone** | 🚧 In Progress | `WCD9378` audio capture / microphone recording |
 | **Sensors (ADSP SSC)** | 🚧 In Progress | Orientation, ambient light, and proximity over active ADSP QRTR |
-| **Native UFS Storage** | ⏳ Planned | Native `ufshc` driver (current build stays strictly RAM-only) |
+| **UFS Storage & Dual Boot** | ✅ Working | UEFI UFS read/write (`ufs=2 ufs_write=1 var_apfs=1`) + standalone one-shot `boot_b` dual boot (`root_apfs=ufs_darwin`), persistent 58 GiB APFS `/private/var` on `darwin` partition, `ufs_var_strategy` `pmap_assert_free` fix, 0 panics, 118–122 FPS, auto-return to Android (RAM-only mode also kept) |
 | **Modem & GPS** | ⏳ Planned | SM8735 MPSS / IPA / QMI LOC |
 | **System Sleep / Wake** | ⏳ Planned | Full suspend/resume across display, input, GPU, and wireless |
 
@@ -88,7 +88,7 @@ Measured on real `onyx` hardware across 180-second sessions (`7 CPU`, `fb_hz=120
 
 - [x] **Stage 1 — Stable RAM-only Baseline:** Boot, input, RAMFS stability, clean exit (`0` panics, `0` `SIGBUS`)
 - [x] **Stage 1.5 — Smooth UI Baseline (40–50 FPS target):** Exceeded at `87.21` avg / `121.9` peak FPS with APPS SMMU Direct Scanout, 7-core SMP, and clean icons
-- [ ] **Stage 2 — Hardware Driver Bring-Up (In Progress):** Wi-Fi 7, Bluetooth, ADSP + Stereo Speakers + App Audio, Haptics (`AW86927`), Battery, Backlight, Torch, Dynamic Island, `.ipa` Installer, and Control Center / Liquid Glass (`m2v-v2`) done; **Cameras (`cam8=2`)**, Sensors (SSC), Microphone, UFS, Modem next
+- [ ] **Stage 2 — Hardware Driver Bring-Up (In Progress):** Wi-Fi 7, Bluetooth, ADSP + Stereo Speakers + App Audio, Haptics (`AW86927`), Battery, Backlight, Torch, Dynamic Island, `.ipa` Installer, Control Center / Liquid Glass (`m2v-v2`), and **UFS Storage & Dual Boot** done; **Cameras**, Sensors (SSC), Microphone, Modem next
 - [ ] **Stage 3 — Integration & Release:** Multi-subsystem stress testing, sleep/wake, reproducible build & source release
 - [ ] **Stage 4 — Final 120 Hz / 120 FPS Polish:** Sustained 120 FPS tuning, frame-pacing telemetry, thermal/power profiles
 
