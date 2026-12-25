@@ -49,7 +49,7 @@ ABL (fastboot boot onyx-boot.img)
 | --- | --- | --- |
 | **XNU Kernel & SMP** | ✅ Working | 7 CPU cores active (Edge Scheduler), EPSS CPUfreq, RPMh DDR scaling, `kmem` VA 12 GB, RAMFS 256 MB submap, 0 panics / 0 `SIGBUS` |
 | **Display & Scanout** | ✅ Working | DPU v10 `INTF_1` + APPS SMMU Direct Scanout (`flip_buffers=3`, 0 underruns, 0 flush timeouts), `fb_hz=120` |
-| **GPU (Adreno 825)** | ✅ Working | Metal → Vulkan (`metal2vulkan` v2 + `mtlb_llvm35_upgrade`) → Turnip (`arm64e PAC00`, on-chip GMEM + `noubwc`, `hakios.drm.c` syncobj `errno` fix), GIC SPI `332` IRQ, `GPU_SUBMIT_CMDS=512`, 0 GPU hangs / 0 `backboardd` restarts, **clean Control Center & Liquid Glass** |
+| **GPU (Adreno 825)** | ✅ Working | Metal → Vulkan (`metal2vulkan` v2 + `mtlb_llvm35_upgrade`) → Turnip (`arm64e PAC00`, on-chip GMEM + UBWC, `hakios.drm.c` syncobj `errno` fix), GIC SPI `332` IRQ, `GPU_SUBMIT_CMDS=512`, 0 GPU hangs / 0 `backboardd` restarts, **clean Control Center & Liquid Glass** |
 | **Touch & Buttons** | ✅ Working | Novatek `NT38771` THP gestures/scrolling, PMIC v7 Power & Vol± buttons |
 | **Backlight** | ✅ Working | DSI v2.9 Command DMA (`backlight_dma=1`) + `AppleARMBacklight` Control Center brightness slider |
 | **Thermal Control** | ✅ Working | TSENS 39/39, smooth multi-step throttling (`low_power_steps=3`) with 2-step recovery |
@@ -61,10 +61,10 @@ ABL (fastboot boot onyx-boot.img)
 | **Flashlight / Torch** | ✅ Working | `PMXR2230` LED flash (`torch=3`) with multi-level brightness control & thermal protection |
 | **`.ipa` App Installer** | ✅ Working | `installerd` + `libhakios-installer.dylib` (SpringBoard `+` & edit menu hooks) + `ldid` + automatic Metal/Vulkan GPU for installed `.ipa` apps (`metal_apps`) |
 | **iOS UI Polish** | ✅ Working | Dynamic Island (`island=2868`, `13/13` hooks + `mg_extra`), Settings icons (`libhakios-iconagent.dylib`), Spotlight keyboard (`libhakios-spotlight.dylib`), **artifact-free Control Center & Liquid Glass** |
+| **UFS Storage & Dual Boot** | ✅ Working | UEFI UFS read/write (`ufs=2 ufs_write=1 var_apfs=1`) + standalone one-shot `boot_b` dual boot (`root_apfs=ufs_darwin`), persistent 58 GiB APFS `/private/var` on `darwin` partition, `ufs_var_strategy` `pmap_assert_free` fix, 0 panics, 118–122 FPS, auto-return to Android (RAM-only mode also kept) |
 | **Cameras** | 🚧 In Progress | **Next focus:** SM8735 `cam8=1` verified (8/8 VRM power rails via `cmd-db` + CCI0 M1 GPIOs mapped); `cam8=2` sensor power-up, MCLK, I2C EEPROM/Chip ID probe & CSI/ISP bring-up next |
 | **Microphone** | 🚧 In Progress | `WCD9378` audio capture / microphone recording |
 | **Sensors (ADSP SSC)** | 🚧 In Progress | Orientation, ambient light, and proximity over active ADSP QRTR |
-| **UFS Storage & Dual Boot** | ✅ Working | UEFI UFS read/write (`ufs=2 ufs_write=1 var_apfs=1`) + standalone one-shot `boot_b` dual boot (`root_apfs=ufs_darwin`), persistent 58 GiB APFS `/private/var` on `darwin` partition, `ufs_var_strategy` `pmap_assert_free` fix, 0 panics, 118–122 FPS, auto-return to Android (RAM-only mode also kept) |
 | **Modem & GPS** | ⏳ Planned | SM8735 MPSS / IPA / QMI LOC |
 | **System Sleep / Wake** | ⏳ Planned | Full suspend/resume across display, input, GPU, and wireless |
 
