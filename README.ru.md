@@ -49,7 +49,7 @@ ABL (fastboot boot onyx-boot.img)
 | --- | --- | --- |
 | **Ядро XNU и SMP** | ✅ Работает | Активны 7 ядер CPU (Edge Scheduler), EPSS CPUfreq, масштабирование DDR через RPMh, `kmem` VA 12 ГБ, RAMFS submap 256 МБ, 0 паник / 0 `SIGBUS` |
 | **Дисплей и Scanout** | ✅ Работает | DPU v10 `INTF_1` + APPS SMMU Direct Scanout (`flip_buffers=3`, 0 underruns, 0 flush timeouts), `fb_hz=120` |
-| **GPU (Adreno 825)** | ✅ Работает | Metal → Vulkan (`metal2vulkan` v2 + `mtlb_llvm35_upgrade`) → Turnip (`arm64e PAC00`, on-chip GMEM + `noubwc`, фикс `errno` в `hakios.drm.c`), GIC SPI `332` IRQ, `GPU_SUBMIT_CMDS=512`, 0 зависаний GPU и 0 перезапусков `backboardd`, **чистый Control Center и Liquid Glass** |
+| **GPU (Adreno 825)** | ✅ Работает | Metal → Vulkan (`metal2vulkan` v2 + `mtlb_llvm35_upgrade`) → Turnip (`arm64e PAC00`, on-chip GMEM + UBWC, фикс `errno` в `hakios.drm.c`), GIC SPI `332` IRQ, `GPU_SUBMIT_CMDS=512`, 0 зависаний GPU и 0 перезапусков `backboardd`, **чистый Control Center и Liquid Glass** |
 | **Тачскрин и кнопки** | ✅ Работает | Novatek `NT38771` THP (жесты, прокрутка), аппаратные кнопки Power и Vol± через PMIC v7 |
 | **Подсветка** | ✅ Работает | DSI v2.9 Command DMA (`backlight_dma=1`) + `AppleARMBacklight` (рабочий ползунок яркости в Control Center) |
 | **Термоконтроль** | ✅ Работает | TSENS 39/39, плавный многоступенчатый троттлинг (`low_power_steps=3`) с восстановлением по 2 шага за тик |
@@ -61,10 +61,10 @@ ABL (fastboot boot onyx-boot.img)
 | **Фонарик / Вспышка** | ✅ Работает | `PMXR2230` LED-вспышка (`torch=3`) с многоуровневой регулировкой яркости и термозащитой |
 | **Установщик `.ipa`** | ✅ Работает | `installerd` + `libhakios-installer.dylib` (хуки `+` и меню редактирования в SpringBoard) + `ldid` + автоматический Metal/Vulkan для установленных `.ipa` (`metal_apps`) |
 | **Полировка UI iOS** | ✅ Работает | Dynamic Island (`island=2868`, `13/13` хуков + `mg_extra`), иконки Настроек (`libhakios-iconagent.dylib`), клавиатура Spotlight (`libhakios-spotlight.dylib`), **Control Center и Liquid Glass без артефактов** |
+| **Хранилище UFS и Dual Boot** | ✅ Работает | Чтение и запись UFS через UEFI (`ufs=2 ufs_write=1 var_apfs=1`) + автономный one-shot dual boot с `boot_b` (`root_apfs=ufs_darwin`), постоянный 58 GiB APFS `/private/var` на разделе `darwin`, фикс `pmap_assert_free` в `ufs_var_strategy`, 0 паник, 118–122 FPS, автовозврат в Android (RAM-only режим также сохранён) |
 | **Камеры** | 🚧 В работе | **Следующий фокус:** `cam8=1` подтверждён на SM8735 (8/8 VRM-рельс через `cmd-db` + разведены CCI0 M1 GPIO); далее `cam8=2` — подача питания сенсора, MCLK, I2C probe EEPROM/Chip ID и CSI/ISP |
 | **Микрофон** | 🚧 В работе | Запись звука с микрофона (`WCD9378`) |
 | **Датчики (ADSP SSC)** | 🚧 В работе | Ориентация, освещённость и приближение поверх рабочего ADSP QRTR |
-| **Хранилище UFS и Dual Boot** | ✅ Работает | Чтение и запись UFS через UEFI (`ufs=2 ufs_write=1 var_apfs=1`) + автономный one-shot dual boot с `boot_b` (`root_apfs=ufs_darwin`), постоянный 58 GiB APFS `/private/var` на разделе `darwin`, фикс `pmap_assert_free` в `ufs_var_strategy`, 0 паник, 118–122 FPS, автовозврат в Android (RAM-only режим также сохранён) |
 | **Модем и GPS** | ⏳ В плане | SM8735 MPSS / IPA / QMI LOC |
 | **Сон и пробуждение** | ⏳ В плане | Полноценный suspend/resume для дисплея, ввода, GPU и беспроводных модулей |
 
