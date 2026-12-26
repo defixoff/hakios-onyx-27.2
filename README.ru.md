@@ -110,7 +110,10 @@ ABL (fastboot boot onyx-boot.img)
 
 ## Благодарности
 
+Огромная и искренняя благодарность авторам и участникам проектов **[ios-hyper](https://github.com/melvincarroz/ios-hyper)** и **[ios-onyx](https://github.com/arbuxiktech/ios-onyx)** за колоссальный вклад в развитие запуска iOS/Darwin на устройствах Qualcomm Snapdragon! Без фундаментальной архитектуры `melvincarroz/ios-hyper` и без огромной практической работы `arbuxiktech/ios-onyx` по адаптации платформы SM8735 (`onyx`) этот порт на Redmi Turbo 4 Pro (Darwin 27.2 / iOS 27.2) развивался бы в разы медленнее. Благодаря их открытому коду, исследованиям железа и инженерным решениям удалось быстро перенести и оживить на нашей сборке поддержку Apple ID и App Store (`UniXNU/AppleAuthStore`), аппаратный микрофон WCD9378 через SoundWire и AudioReach SPF, стек модема SM8735 MPSS / IPA 5.5 с UFS 4.0, важные правки Turnip для Adreno 825 и таблицы сенсора OV08F. Отдельный респект за то, что делитесь наработками в open source — именно такие проекты двигают всё сообщество вперёд!
+
+- **[ios-hyper (`melvincarroz/ios-hyper`)](https://github.com/melvincarroz/ios-hyper)** — фундаментальная архитектура Darwin 27 на Snapdragon, компоненты userland (`mg_extra`, установщик `.ipa`, `m2v`, ADSP/SPF, IPA/MPSS/QMI, референсы SM8850 / Adreno Gen8)
+- **[ios-onyx (`arbuxiktech/ios-onyx`)](https://github.com/arbuxiktech/ios-onyx)** — адаптации под SM8735 / POCO F7 (`onyx`): интеграция `UniXNU/AppleAuthStore`, микрофон WCD9378 (`sm8735_mic.inc` + SPF), стек модема SM8735 MPSS / IPA 5.5 и UFS 4.0, правки Turnip для Adreno 825, таблицы сенсора OV08F
 - **[HakiOS (`hakios-xnu-kernel`)](https://github.com/oosexgang/hakios-xnu-kernel)** — ядро XNU 12377.121.6, загрузчик, APFS и архитектура драйверов
-- **`ios-hyper`** — компоненты userland Darwin 27 (`mg_extra`, установщик `.ipa`, `m2v` / референсы SM8850 / Adreno Gen8)
 - **Mesa / Freedreno Turnip** — открытый Vulkan-драйвер для Adreno 8xx
 - **Apple Inc.** — открытое ядро XNU (APSL 2.0)

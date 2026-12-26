@@ -110,7 +110,10 @@ Measured on real `onyx` hardware across 180-second sessions (`7 CPU`, `fb_hz=120
 
 ## Credits
 
+A huge and sincere thank-you to the authors and contributors of **[ios-hyper](https://github.com/melvincarroz/ios-hyper)** and **[ios-onyx](https://github.com/arbuxiktech/ios-onyx)** for their tremendous work advancing iOS/Darwin on Qualcomm Snapdragon devices! Without the foundational architecture of `melvincarroz/ios-hyper` and the extensive SM8735 (`onyx`) platform engineering in `arbuxiktech/ios-onyx`, this Darwin 27.2 / iOS 27.2 port for the Redmi Turbo 4 Pro would have progressed far more slowly. Thanks to their open-source code, hardware research, and engineering solutions, we were able to rapidly integrate and bring up Apple ID and App Store support (`UniXNU/AppleAuthStore`), the WCD9378 SoundWire + AudioReach SPF microphone, the SM8735 MPSS / IPA 5.5 modem stack with UFS 4.0 support, key Turnip fixes for Adreno 825, and OV08F sensor tables. Massive respect for sharing your work openly with the community — projects like yours are what move the entire ecosystem forward!
+
+- **[ios-hyper (`melvincarroz/ios-hyper`)](https://github.com/melvincarroz/ios-hyper)** — Foundational Darwin 27 on Snapdragon architecture, userland components (`mg_extra`, `.ipa` installer, `m2v`, ADSP/SPF, IPA/MPSS/QMI, SM8850 / Adreno Gen8 references)
+- **[ios-onyx (`arbuxiktech/ios-onyx`)](https://github.com/arbuxiktech/ios-onyx)** — SM8735 / POCO F7 (`onyx`) adaptations: `UniXNU/AppleAuthStore` integration, WCD9378 microphone (`sm8735_mic.inc` + SPF), SM8735 MPSS / IPA 5.5 & UFS 4.0 support, Adreno 825 Turnip fixes, OV08F sensor tables
 - **[HakiOS (`hakios-xnu-kernel`)](https://github.com/oosexgang/hakios-xnu-kernel)** — XNU 12377.121.6 kernel base, loader, APFS, and driver architecture
-- **`ios-hyper`** — Darwin 27 userland components (`mg_extra`, `.ipa` installer, `m2v` / SM8850 / Adreno Gen8 references)
 - **Mesa / Freedreno Turnip** — Open-source Vulkan driver for Adreno 8xx
 - **Apple Inc.** — Open-source XNU kernel (APSL 2.0)
