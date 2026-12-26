@@ -13,7 +13,7 @@
 
 - **RAM-only & UFS Dual Boot:** Supports both non-destructive `fastboot boot` (nothing written to flash) and standalone one-shot `boot_b` dual boot on UFS with a persistent 58 GiB APFS `/private/var` volume and automatic return to Android on reboot.
 - **Hardware-accelerated 120 Hz UI:** Full Metal-over-Vulkan (`metal2vulkan` v2 + Mesa Turnip `arm64e PAC00` with on-chip GMEM & hardware UBWC 5.0) on **Adreno 825**, paired with **APPS SMMU Direct Scanout** on DPU v10, with clean **Control Center** and **Liquid Glass** rendering.
-- **Daily-usable test baseline:** **~28 s boot**, **up to 120–122 FPS** peak (**`100.32 FPS`** weighted moving average with hardware UBWC 5.0 & **~73% on-chip GMEM**), **0 kernel panics**, **0 `SIGBUS`**, **0 UI crashes**, plus working **rear & front cameras (30 FPS in `Camera.app`)**, **ADSP SSC sensors (auto-rotate, Compass with degrees, Auto-Brightness toggle)**, **Wi-Fi 7**, **Bluetooth**, **dual top & bottom stereo speakers & app audio (`AW88261`)**, **haptics (`AW86927`)**, **battery**, **brightness**, **flashlight**, **Dynamic Island**, **UFS storage & dual boot**, and **`.ipa` app installation**.
+- **Daily-usable test baseline:** **~28 s boot**, **up to 120–122 FPS** peak (**`100.32 FPS`** weighted moving average with hardware UBWC 5.0 & **~73% on-chip GMEM**), **0 kernel panics**, **0 `SIGBUS`**, **0 UI crashes**, plus working **rear & front cameras (30 FPS in `Camera.app`)**, **ADSP SSC sensors (auto-rotate, Compass with degrees, Auto-Brightness toggle)**, **Wi-Fi 7**, **Bluetooth**, **dual top & bottom stereo speakers & app audio (`AW88261`)**, **haptics (`AW86927`)**, **charging (Xiaomi MCA GLINK + `SC8581` 14V OVP + USB-C PD / QC 9V + JEITA)**, **battery & native Battery Health UI**, **brightness**, **flashlight**, **Dynamic Island & `Split828` status bar**, **UFS storage & dual boot**, and **`.ipa` app installation**.
 
 ### Boot Chain
 
@@ -40,7 +40,7 @@ ABL (fastboot boot onyx-boot.img)
 | **Audio** | Qualcomm ADSP (AudioReach SPF/GPR) + Dual `AW88261` smart amps + `WCD9378` codec |
 | **Haptics** | Awinic `AW86927` (`@0x5a`) LRA haptic driver with native waveform firmware |
 | **Cameras** | Rear 50 MP `Sony IMX882` (C-PHY 3-trio) + Front 20 MP `OV20B40` (D-PHY 4-lane) + 8 MP `OV08F` via SM8735 `CSIPHY`/`CSID-lite`/`IFE-lite` |
-| **Power & PMIC** | PMIC Arbiter v7 (`PMK8550` / `PMXR2230`), `TI BQ27Z561` fuel gauge |
+| **Power & PMIC** | PMIC Arbiter v7 (`PMK8550` / `PMXR2230`), `TI BQ27Z561` fuel gauge (`@0x55`), `SC8581` OVP/charge pump (`@0x6f`), Xiaomi MCA ADSP GLINK |
 
 ---
 
@@ -58,14 +58,14 @@ ABL (fastboot boot onyx-boot.img)
 | **Bluetooth** | ✅ Working | `WCN7750` Orion UART (`bt=2`), firmware load, `bluetoothd` connected, live BLE scanning (`340+` LE reports / 30 s, Apple devices detected, 0 errors) |
 | **ADSP, Stereo Speakers & App Audio** | ✅ Working | Full 11-step ADSP boot & SPF/GPR link (`31 ms` clean stop), `LPAIF_VA` (`SD1`, 48 kHz I2S), **both top & bottom `AW88261` stereo speakers** (`0x34`/`0x35`, `SYSST=0x0311`, `spksw gpio183` EGPIO `BIT(12)` fix), `libhakios-audiotune.dylib` (6/6 chains) + `libhakios-volume.dylib`, live system sounds, ringtones & app audio |
 | **Haptics** | ✅ Working | `AW86927` (`@0x5a`, chip ID `0x9270`, `haptic=5 haptic_tap_gain=0x58`), native `aw8697_haptic.bin` (11 waveforms) + safe built-in fallback, crisp UI & ringtone tactile feedback |
-| **Battery** | ✅ Working | `TI BQ27Z561` over TLMM bitbang I2C (`@0x55`) — live SOC, voltage, current, temp & cycles in kernel and SpringBoard UI |
+| **Battery & Health UI** | ✅ Working | `TI BQ27Z561` over TLMM bitbang I2C (`@0x55`) — live SOC, voltage, current, temp & cycles in kernel and SpringBoard UI + **native Battery Health UI** in Settings (`libhakios-batteryhealth.dylib`: max capacity %, cycle count, charging state) |
 | **Flashlight / Torch** | ✅ Working | `PMXR2230` LED flash (`torch=3`) with multi-level brightness control & thermal protection |
 | **`.ipa` App Installer** | ✅ Working | `installerd` + `libhakios-installer.dylib` (SpringBoard `+` & edit menu hooks) + `ldid` + automatic Metal/Vulkan GPU for installed `.ipa` apps (`metal_apps`) |
-| **iOS UI Polish** | ✅ Working | Dynamic Island (`island=2868`, `13/13` hooks + `mg_extra`), Settings icons (`libhakios-iconagent.dylib`), Spotlight keyboard (`libhakios-spotlight.dylib`), **artifact-free Control Center & Liquid Glass** |
+| **iOS UI Polish** | ✅ Working | Dynamic Island (`island=2868`, `13/13` hooks + `mg_extra`), **`Split828` status bar** (single battery % inside icon), Settings icons (`libhakios-iconagent.dylib`), Spotlight keyboard (`libhakios-spotlight.dylib`), **artifact-free Control Center & Liquid Glass** |
 | **UFS Storage & Dual Boot** | ✅ Working | UEFI UFS read/write (`ufs=2 ufs_write=1 var_apfs=1`) + standalone one-shot `boot_b` dual boot (`root_apfs=ufs_darwin`), persistent 58 GiB APFS `/private/var` on `darwin` partition, `ufs_var_strategy` `pmap_assert_free` fix, 0 panics, 118–122 FPS, auto-return to Android (RAM-only mode also kept) |
 | **Cameras** | ✅ Working | Both rear (**Sony IMX882**, 4096×3072 RAW10 C-PHY) & front (**OV20B40**, 2592×1944 RAW10 D-PHY) cameras working in iOS 27.2 `Camera.app` at **30.0 FPS** (`cam8=7` `/dev/hakios-camera` + `libhakios-capture.dylib` + `libhakios-camapp.dylib`), 1:1 preview aspect ratio, CCM/LSC/AWB/AE color tuning, clean highlights, selfie mirroring, camera switching & still photo capture, 0 panics / 0 CRC errors *(optional later: VCM autofocus & ultrawide `OV08F`)* |
 | **Sensors (ADSP SSC)** | ✅ Working | ADSP FastRPC (`SM8735` SMMU `0x1004`/`0x1044`, `/persist/`, `sensors.pack` 430 entries) + SSC (`mag_cal` calibration, accel/gyro/mag/ALS) + `CoreMotion` (`motion.m`): **auto-rotate**, **Compass** (dial + degrees readout), and **Auto-Brightness** working *(minor polish: `tsl2522_fb` ALS on-change tuning; `Measure` hits a `Jet.framework` Metal shader assert)* |
-| **Charging** | ⏳ Planned | USB-PD / charging IC / `battmgr` (ADSP GLINK), cable detection, live charging current & iOS lockscreen charging status |
+| **Charging** | ✅ Working | ADSP `PMIC_RTR_ADSP_APPS` + Xiaomi MCA GLINK (`USB_ICL=3A` / `CHG_CURRENT=3A`, `ibus=2.83 A`, net battery charge `+0.8–1.14 A`, `< 500 ms` plug/unplug detection & Dynamic Island animation), `SC8581` 14V OVP/OVPGATE + JEITA safety window, USB-C PD 9V (`0x2101b`) & QC/HVDCP 9V (`0x2013`) with 5V auto-rollback |
 | **Apple ID Services** | ⏳ Planned | Apple ID sign-in, App Store, iCloud (`AuthKit` / `FairPlay` / `Mescal` / `StoreKit` / `appstored`) |
 | **Microphone** | 🚧 In Progress | `WCD9378` audio capture / microphone recording |
 | **Modem & GPS** | ⏳ Planned | SM8735 MPSS / IPA / QMI LOC |
@@ -93,7 +93,7 @@ Measured on real `onyx` hardware across 180-second sessions (`7 CPU`, `fb_hz=120
 
 - [x] **Stage 1 — Stable RAM-only Baseline:** Boot, input, RAMFS stability, clean exit (`0` panics, `0` `SIGBUS`)
 - [x] **Stage 1.5 — Smooth UI Baseline (40–50 FPS target):** Exceeded at `87.21` avg / `121.9` peak FPS with APPS SMMU Direct Scanout, 7-core SMP, and clean icons
-- [ ] **Stage 2 — Hardware Driver Bring-Up (In Progress):** **Rear & Front Cameras (30 FPS `Camera.app`)**, **ADSP SSC Sensors (Auto-Rotate, Compass, Auto-Brightness)**, **On-chip GMEM (~73%) & UBWC 5.0**, **Top & Bottom Stereo Speakers (`AW88261`) + App Audio**, Wi-Fi 7, Bluetooth, ADSP, Haptics (`AW86927`), Battery, Backlight, Torch, Dynamic Island, `.ipa` Installer, Control Center / Liquid Glass (`m2v-v2`), and **UFS Storage & Dual Boot** done; **Charging**, **Apple ID Services (App Store, iCloud, etc.)**, **Microphone**, and **Modem** next
+- [ ] **Stage 2 — Hardware Driver Bring-Up (In Progress):** **Rear & Front Cameras (30 FPS `Camera.app`)**, **ADSP SSC Sensors (Auto-Rotate, Compass, Auto-Brightness)**, **On-chip GMEM (~73%) & UBWC 5.0**, **Top & Bottom Stereo Speakers (`AW88261`) + App Audio**, Wi-Fi 7, Bluetooth, ADSP, Haptics (`AW86927`), **Charging (MCA + `SC8581` 14V OVP + PD/QC 9V + JEITA) & Native Battery Health UI**, Battery, Backlight, Torch, Dynamic Island & `Split828` Status Bar, `.ipa` Installer, Control Center / Liquid Glass (`m2v-v2`), and **UFS Storage & Dual Boot** done; **Apple ID Services (App Store, iCloud, etc.)**, **Microphone**, and **Modem** next
 - [ ] **Stage 3 — Integration & Release:** Multi-subsystem stress testing, sleep/wake, reproducible build & source release
 - [ ] **Stage 4 — Final 120 Hz / 120 FPS Polish:** Sustained 120 FPS tuning, frame-pacing telemetry, thermal/power profiles
 
