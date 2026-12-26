@@ -48,12 +48,12 @@ ABL (fastboot boot onyx-boot.img)
 
 | Подсистема | Статус | Подтверждённые детали |
 | --- | --- | --- |
-| **Ядро XNU и SMP** | ✅ Работает | Активны 7 ядер CPU (Edge Scheduler), EPSS CPUfreq, масштабирование DDR через RPMh, `kmem` VA 12 ГБ, RAMFS submap 256 МБ, 0 паник / 0 `SIGBUS` |
+| **Ядро XNU и SMP** | ✅ Работает | Активны 7 ядер CPU (Edge Scheduler), динамический EPSS `cpu_gov` + адаптивная парковка Prime X4 / сна (`0x77` / `0x3`), адаптивный RPMh DDR (`ddr=3`: `16383`/`1024`/`512`), `kmem` VA 12 ГБ, RAMFS submap 256 МБ, 0 паник / 0 `SIGBUS` |
 | **Дисплей и Scanout** | ✅ Работает | DPU v10 `INTF_1` + APPS SMMU Direct Scanout (`flip_buffers=3`, 0 underruns, 0 flush timeouts), `fb_hz=120` |
-| **GPU (Adreno 825)** | ✅ Работает | Metal → Vulkan (`metal2vulkan` v2 + `mtlb_llvm35_upgrade`) → Turnip (`arm64e PAC00`, **on-chip GMEM ~73% / `sysmem_auto 0.58%`** через `prefer_gmem` + `big_gmem,tune_small`, аппаратный **UBWC 5.0**, фикс `errno` в `hakios.drm.c`), GIC SPI `332` IRQ, `GPU_SUBMIT_CMDS=512`, 0 зависаний GPU и 0 перезапусков `backboardd`, **чистый Control Center и Liquid Glass** |
+| **GPU (Adreno 825)** | ✅ Работает | Metal → Vulkan (`metal2vulkan` v2 + `mtlb_llvm35_upgrade`) → Turnip (`arm64e PAC00`, **on-chip GMEM ~73% / `sysmem_auto 0.58%`**, аппаратный **UBWC 5.0**), **динамический GPU governor (`gpu8_gov=1`: `264 MHz` простой / `644–1150 MHz` работа, 4 уровня GMU BW, `frame_us=3000`)**, GIC SPI `332` IRQ, `GPU_SUBMIT_CMDS=512`, 0 зависаний GPU и 0 перезапусков `backboardd`, **чистый Control Center и Liquid Glass** |
 | **Тачскрин и кнопки** | ✅ Работает | Novatek `NT38771` THP (жесты, прокрутка), аппаратные кнопки Power и Vol± через PMIC v7 |
 | **Подсветка и автояркость** | ✅ Работает | DSI v2.9 Command DMA (`backlight_dma=1`) + `AppleARMBacklight` (рабочий ползунок яркости в Control Center) + **тумблер автояркости** в Настройках (`MGGetBoolAnswer` interpose + `PSBrightnessSettingsDetail` + сохранение `hw.backlight.auto` в ядре) |
-| **Термоконтроль** | ✅ Работает | TSENS 39/39, плавный многоступенчатый троттлинг (`low_power_steps=3`) с восстановлением по 2 шага за тик |
+| **Термоконтроль и питание** | ✅ Работает | TSENS 39/39, двухуровневый thermal (`guard 85/77 °C` + `EPSS 88/80 °C`, откат по 2 шага, `low_power_steps=3`), адаптивная парковка Prime X4 и сна, адаптивный DDR (`ddr=3`), динамический GPU governor (`gpu8_gov=1`), сон драйверов (`nt38771`/`buttons`/`ssc`): **−56% среднего тока (`-1048 → -456 mA`)**, средняя температура **−9.5 °C** (`85.9 → 76.4 °C`) |
 | **Wi-Fi 7** | ✅ Работает | `WCN7750` (`ath12k`), сканирование, WPA2 4-way handshake (`47 мс`), `BLOCK ACK 64`, DHCP IPv4/IPv6, интернет в Safari (`35.88 МБ` RX, 0 паник, чистая остановка `121 мс`) |
 | **Bluetooth** | ✅ Работает | `WCN7750` Orion UART (`bt=2`), загрузка прошивок, `bluetoothd` подключён, живое BLE-сканирование (`340+` LE-отчётов / 30 с, определяются устройства Apple, 0 ошибок) |
 | **ADSP, стереодинамики и звук в приложениях** | ✅ Работает | Полный 11-шаговый запуск ADSP и SPF/GPR линк (чистая остановка `31 мс`), `LPAIF_VA` (`SD1`, 48 кГц I2S), **оба стереодинамика — верхний и нижний `AW88261`** (`0x34`/`0x35`, `SYSST=0x0311`, фикс `spksw gpio183` EGPIO `BIT(12)`), `libhakios-audiotune.dylib` (6/6 цепочек) + `libhakios-volume.dylib`, системные звуки, рингтоны и звук в приложениях |
@@ -64,7 +64,7 @@ ABL (fastboot boot onyx-boot.img)
 | **Полировка UI iOS** | ✅ Работает | Dynamic Island (`island=2868`, `13/13` хуков + `mg_extra`), **статус-бар `Split828`** (единый % внутри иконки батареи), иконки Настроек (`libhakios-iconagent.dylib`), клавиатура Spotlight (`libhakios-spotlight.dylib`), **Control Center и Liquid Glass без артефактов** |
 | **Хранилище UFS и Dual Boot** | ✅ Работает | Чтение и запись UFS через UEFI (`ufs=2 ufs_write=1 var_apfs=1`) + автономный one-shot dual boot с `boot_b` (`root_apfs=ufs_darwin`), постоянный 58 GiB APFS `/private/var` на разделе `darwin`, фикс `pmap_assert_free` в `ufs_var_strategy`, 0 паник, 118–122 FPS, автовозврат в Android (RAM-only режим также сохранён) |
 | **Камеры** | ✅ Работает | Обе камеры — задняя (**Sony IMX882**, 4096×3072 RAW10 C-PHY) и фронтальная (**OV20B40**, 2592×1944 RAW10 D-PHY) — работают в iOS 27.2 `Camera.app` на стабильных **30.0 FPS** (`cam8=7` `/dev/hakios-camera` + `libhakios-capture.dylib` + `libhakios-camapp.dylib`), пропорции превью 1:1, калибровка CCM/LSC/AWB/AE, чистые блики, селфи-зеркалирование, переключение камер и фотосъёмка, 0 паник / 0 CRC-ошибок *(опционально позже: VCM автофокус и ширик `OV08F`)* |
-| **Датчики (ADSP SSC)** | ✅ Работает | ADSP FastRPC (`SM8735` SMMU `0x1004`/`0x1044`, `/persist/`, `sensors.pack` 430 записей) + SSC (калибровка `mag_cal`, акселерометр/гироскоп/магнитометр/ALS) + `CoreMotion` (`motion.m`): работают **автоповорот**, **Компас** (шкала и градусы) и **автояркость** *(мелкая полировка: режим `on_change` для `tsl2522_fb`; вылет `Measure` связан с Metal-шейдером `Jet.framework`)* |
+| **Датчики (ADSP SSC)** | ✅ Работает | ADSP FastRPC (`SM8735` SMMU `0x1004`/`0x1044`, `/persist/`, `sensors.pack` 430 записей) + SSC (калибровка `mag_cal`, акселерометр/гироскоп/магнитометр/ALS) + `CoreMotion` (`motion.m`): работают **автоповорот**, **Компас** (шкала и градусы) и **автояркость** (`tsl2522_fb` ALS `MSG_ON_CHANGE` подтверждён без ошибок; *мелкая полировка: вылет `Measure` связан с Metal-шейдером `Jet.framework`*) |
 | **Зарядка** | ✅ Работает | ADSP `PMIC_RTR_ADSP_APPS` + Xiaomi MCA GLINK (`USB_ICL=3A` / `CHG_CURRENT=3A`, `ibus=2.83 A`, чистый ток в батарею `+0.8–1.14 A`, детекция кабеля `< 500 мс` и анимация Dynamic Island), защита `SC8581` 14V OVP/OVPGATE + JEITA, USB-C PD 9V (`0x2101b`) и QC/HVDCP 9V (`0x2013`) с автооткатом на 5V |
 | **Сервисы Apple ID** | ⏳ В плане | Вход в Apple ID, App Store, iCloud и сопутствующие сервисы (`AuthKit` / `FairPlay` / `Mescal` / `StoreKit` / `appstored`) |
 | **Микрофон** | 🚧 В работе | Запись звука с микрофона (`WCD9378`) |
@@ -77,9 +77,10 @@ ABL (fastboot boot onyx-boot.img)
 
 Измерено на реальном устройстве `onyx` в 180-секундных прогонах (`7 CPU`, `fb_hz=120`, `fb_scanout=1`, аппаратный UBWC 5.0 включён):
 
-- **Частота кадров UI (180 с прогон с аппаратным UBWC 5.0):**
-  - **100.32 FPS** взвешенно в движении (`8 415` кадров, `over_20 = 3.09%`, `over_34 = 1.89%`, `ubwc=171 578`)
-  - **116.88–121.9 FPS** на пике при активной прокрутке и анимациях (`p50 < 9 мс`, `p95 < 10–15 мс`, `0` пауз)
+- **Частота кадров UI и Thermal/Power (180 с прогоны с UBWC 5.0 + динамическими governor’ами):**
+  - **100.3 FPS** в движении (**69%** активных секунд ≥100 FPS, опоздавшие кадры снижены **`12.4% → 7.7%`**, `ubwc=171 578`)
+  - **116.88–123.9 FPS** на пике при активной прокрутке и анимациях (`p50 < 9 мс`, `p95 < 10–15 мс`, `0` пауз)
+  - **−56% расхода батареи** (`-1048 → -456 mA` в среднем, `+1326 mA` на зарядке), средняя температура SoC **76.4 °C** (вместо `85.9 °C`), полный возврат троттлинга в `0/17`
 - **GPU и GMEM (`metal2vulkan` v2 + Turnip):**
   - **7 948–8 056** Metal/Vulkan сабмитов за 180 с, **8 271–8 536** прерываний GPU, **~73% on-chip GMEM** (`170 447 / 234 000` render-пассов, `sysmem_auto` всего **0.58%**), **0** зависаний GPU, **0** потерянных сабмитов, чистый Control Center и Liquid Glass
 - **Камеры (`cam8=7` в `Camera.app`):**
