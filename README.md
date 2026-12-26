@@ -12,8 +12,8 @@
 **HakiOS for `onyx`** boots Apple's XNU kernel (`12377.121.6`) and a Darwin 27.2 / iOS 27.2 userland directly on the Redmi Turbo 4 Pro / POCO F7 hardware — either **100% from RAM** or via **UFS flash dual boot**.
 
 - **RAM-only & UFS Dual Boot:** Supports both non-destructive `fastboot boot` (nothing written to flash) and standalone one-shot `boot_b` dual boot on UFS with a persistent 58 GiB APFS `/private/var` volume and automatic return to Android on reboot.
-- **Hardware-accelerated 120 Hz UI:** Full Metal-over-Vulkan (`metal2vulkan` v2 + Mesa Turnip `arm64e PAC00` with on-chip GMEM) on **Adreno 825**, paired with **APPS SMMU Direct Scanout** on DPU v10, with clean **Control Center** and **Liquid Glass** rendering.
-- **Daily-usable test baseline:** **~28 s boot**, **up to 120–122 FPS** peak (`87.21 FPS` weighted moving average in the 180 s benchmark), **0 kernel panics**, **0 `SIGBUS`**, **0 UI crashes**, plus working **Wi-Fi 7**, **Bluetooth**, **stereo speakers & app audio**, **haptics (`AW86927`)**, **battery**, **brightness**, **flashlight**, **Dynamic Island**, **UFS storage & dual boot**, and **`.ipa` app installation**.
+- **Hardware-accelerated 120 Hz UI:** Full Metal-over-Vulkan (`metal2vulkan` v2 + Mesa Turnip `arm64e PAC00` with on-chip GMEM & hardware UBWC 5.0) on **Adreno 825**, paired with **APPS SMMU Direct Scanout** on DPU v10, with clean **Control Center** and **Liquid Glass** rendering.
+- **Daily-usable test baseline:** **~28 s boot**, **up to 120–122 FPS** peak (**`100.32 FPS`** weighted moving average with hardware UBWC), **0 kernel panics**, **0 `SIGBUS`**, **0 UI crashes**, plus working **rear & front cameras (30 FPS in `Camera.app`)**, **Wi-Fi 7**, **Bluetooth**, **stereo speakers & app audio**, **haptics (`AW86927`)**, **battery**, **brightness**, **flashlight**, **Dynamic Island**, **UFS storage & dual boot**, and **`.ipa` app installation**.
 
 ### Boot Chain
 
@@ -39,11 +39,12 @@ ABL (fastboot boot onyx-boot.img)
 | **Connectivity** | Qualcomm `WCN7750` (Wi-Fi 7 `ath12k` + Orion UART Bluetooth) |
 | **Audio** | Qualcomm ADSP (AudioReach SPF/GPR) + Dual `AW88261` smart amps + `WCD9378` codec |
 | **Haptics** | Awinic `AW86927` (`@0x5a`) LRA haptic driver with native waveform firmware |
+| **Cameras** | Rear 50 MP `Sony IMX882` (C-PHY 3-trio) + Front 20 MP `OV20B40` (D-PHY 4-lane) + 8 MP `OV08F` via SM8735 `CSIPHY`/`CSID-lite`/`IFE-lite` |
 | **Power & PMIC** | PMIC Arbiter v7 (`PMK8550` / `PMXR2230`), `TI BQ27Z561` fuel gauge |
 
 ---
 
-## Current Status (Verified on Hardware — Dec 25, 2026)
+## Current Status (Verified on Hardware — Dec 26, 2026)
 
 | Subsystem | Status | Verified Details |
 | --- | --- | --- |
@@ -62,7 +63,7 @@ ABL (fastboot boot onyx-boot.img)
 | **`.ipa` App Installer** | ✅ Working | `installerd` + `libhakios-installer.dylib` (SpringBoard `+` & edit menu hooks) + `ldid` + automatic Metal/Vulkan GPU for installed `.ipa` apps (`metal_apps`) |
 | **iOS UI Polish** | ✅ Working | Dynamic Island (`island=2868`, `13/13` hooks + `mg_extra`), Settings icons (`libhakios-iconagent.dylib`), Spotlight keyboard (`libhakios-spotlight.dylib`), **artifact-free Control Center & Liquid Glass** |
 | **UFS Storage & Dual Boot** | ✅ Working | UEFI UFS read/write (`ufs=2 ufs_write=1 var_apfs=1`) + standalone one-shot `boot_b` dual boot (`root_apfs=ufs_darwin`), persistent 58 GiB APFS `/private/var` on `darwin` partition, `ufs_var_strategy` `pmap_assert_free` fix, 0 panics, 118–122 FPS, auto-return to Android (RAM-only mode also kept) |
-| **Cameras** | 🚧 In Progress | **Next focus:** SM8735 `cam8=1` verified (8/8 VRM power rails via `cmd-db` + CCI0 M1 GPIOs mapped); `cam8=2` sensor power-up, MCLK, I2C EEPROM/Chip ID probe & CSI/ISP bring-up next |
+| **Cameras** | ✅ Working | Both rear (**Sony IMX882**, 4096×3072 RAW10 C-PHY) & front (**OV20B40**, 2592×1944 RAW10 D-PHY) cameras working in iOS 27.2 `Camera.app` at **30.0 FPS** (`cam8=7` `/dev/hakios-camera` + `libhakios-capture.dylib` + `libhakios-camapp.dylib`), 1:1 preview aspect ratio, CCM/LSC/AWB/AE color tuning, clean highlights, selfie mirroring, camera switching & still photo capture, 0 panics / 0 CRC errors *(optional later: VCM autofocus & ultrawide `OV08F`)* |
 | **Microphone** | 🚧 In Progress | `WCD9378` audio capture / microphone recording |
 | **Sensors (ADSP SSC)** | 🚧 In Progress | Orientation, ambient light, and proximity over active ADSP QRTR |
 | **Modem & GPS** | ⏳ Planned | SM8735 MPSS / IPA / QMI LOC |
@@ -72,13 +73,15 @@ ABL (fastboot boot onyx-boot.img)
 
 ## Performance Highlights
 
-Measured on real `onyx` hardware across 180-second sessions (`7 CPU`, `fb_hz=120`, `fb_scanout=1`, `tu_debug=noubwc`):
+Measured on real `onyx` hardware across 180-second sessions (`7 CPU`, `fb_hz=120`, `fb_scanout=1`, hardware UBWC 5.0 enabled):
 
-- **UI Frame Rate (`Onyx-base` 180 s benchmark):**
-  - **87.21 FPS** weighted moving average across 107 windows (`7,024` moving frames / `80,543 ms`)
-  - **102–121.9 FPS** peak in active scrolling and animations (`p50 < 9 ms`, `p95 < 10–15 ms`, `0` pauses)
+- **UI Frame Rate (180 s benchmark with hardware UBWC 5.0):**
+  - **100.32 FPS** weighted moving average (`8,415` moving frames, `over_20 = 3.09%`, `over_34 = 1.89%`, `ubwc=171,578`)
+  - **116.88–121.9 FPS** peak in active scrolling and animations (`p50 < 9 ms`, `p95 < 10–15 ms`, `0` pauses)
 - **GPU & GMEM (`metal2vulkan` v2 + Turnip):**
   - **7,948–8,056** Metal/Vulkan submits per 180 s, **8,271–8,536** GPU IRQs, **10,568** on-chip GMEM render passes, **0** GPU hangs, **0** dropped submits, clean Control Center & Liquid Glass
+- **Cameras (`cam8=7` in `Camera.app`):**
+  - **30.0 FPS** sustained on both rear **IMX882** (4096×3072 RAW10, `PrimaryScaler 14.8 ms`) and front **OV20B40** (2592×1944 RAW10, `PrimaryScaler 17.0 ms`), 1:1 aspect ratio, **0** CRC/overflow errors
 - **Stability:**
   - **0** kernel panics, **0** `SIGBUS`, **0** `SpringBoard` / `backboardd` crashes, **0** service watchdogs, clean return to `xnuloader`
 
@@ -88,7 +91,7 @@ Measured on real `onyx` hardware across 180-second sessions (`7 CPU`, `fb_hz=120
 
 - [x] **Stage 1 — Stable RAM-only Baseline:** Boot, input, RAMFS stability, clean exit (`0` panics, `0` `SIGBUS`)
 - [x] **Stage 1.5 — Smooth UI Baseline (40–50 FPS target):** Exceeded at `87.21` avg / `121.9` peak FPS with APPS SMMU Direct Scanout, 7-core SMP, and clean icons
-- [ ] **Stage 2 — Hardware Driver Bring-Up (In Progress):** Wi-Fi 7, Bluetooth, ADSP + Stereo Speakers + App Audio, Haptics (`AW86927`), Battery, Backlight, Torch, Dynamic Island, `.ipa` Installer, Control Center / Liquid Glass (`m2v-v2`), and **UFS Storage & Dual Boot** done; **Cameras**, Sensors (SSC), Microphone, Modem next
+- [ ] **Stage 2 — Hardware Driver Bring-Up (In Progress):** **Rear & Front Cameras (30 FPS `Camera.app`)**, Wi-Fi 7, Bluetooth, ADSP + Stereo Speakers + App Audio, Haptics (`AW86927`), Battery, Backlight, Torch, Dynamic Island, `.ipa` Installer, Control Center / Liquid Glass (`m2v-v2` + UBWC 5.0), and **UFS Storage & Dual Boot** done; **Sensors (ADSP SSC)**, **Microphone**, **Modem** next
 - [ ] **Stage 3 — Integration & Release:** Multi-subsystem stress testing, sleep/wake, reproducible build & source release
 - [ ] **Stage 4 — Final 120 Hz / 120 FPS Polish:** Sustained 120 FPS tuning, frame-pacing telemetry, thermal/power profiles
 
