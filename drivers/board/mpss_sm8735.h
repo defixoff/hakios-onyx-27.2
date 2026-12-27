@@ -797,11 +797,11 @@ mpss_sm8735_thread(__unused void *arg, __unused wait_result_t w)
 	 * Wait for both Wi-Fi and ADSP to finish before MPSS touches TrustZone/AOP!
 	 */
 	if (last_step != 0) {
-		tell("mpss: waiting for Wi-Fi and ADSP before starting SM8735 modem\n");
-		for (unsigned s = 0; s < 75 && !adsp_bringup_done; s++) {
+		tell("mpss: waiting for Wi-Fi and ADSP step 7 before starting SM8735 modem\n");
+		for (unsigned s = 0; s < 75 && !adsp_step7_done; s++) {
 			sleep_ms(1000);
 		}
-		sleep_ms(2000);
+		sleep_ms(500);
 	} else {
 		sleep_ms(20000);
 	}
@@ -825,8 +825,15 @@ mpss_sm8735_thread(__unused void *arg, __unused wait_result_t w)
 	}
 	tell("mpss: SM8735 booting modem (mpss=1 / cell=1)\n");
 	(void)mpss_sm8735_assign(0x84a00000ull, 0x3700000ull);
-	(void)mpss_sm8735_rails(384, 320);
-	(void)mailbox_send("{class: image, res: load_state, name: modem, val: on}");
+	if (!mpss_sm8735_rails(384, 320)) {
+		tell("mpss: rails(384, 320) FAILED\n");
+	}
+	if (!mailbox_send("{class: image, res: load_state, name: modem, val: on}")) {
+		sleep_ms(100);
+		if (!mailbox_send("{class: image, res: load_state, name: modem, val: on}")) {
+			tell("mpss: AOP load_state modem=on FAILED\n");
+		}
+	}
 	(void)mpss_sm8735_our_item();
 	if (option("mpss_ipa") || option("cell_data")) {
 		(void)mpss_sm8735_ipa_bcm();
@@ -905,9 +912,12 @@ hakios_mpss_sm8735_start(void)
 		extern void hakios_mpss_early_devs(void);
 		hakios_mpss_early_devs();
 	}
+	mpss_sm8735_active = true;
 	if (kernel_thread_start(mpss_sm8735_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 		tell("mpss: SM8735 modem bring-up started (mpss=%u cell=%u)\n", mpss_arg, cell_arg);
+	} else {
+		mpss_sm8735_active = false;
 	}
 }
 

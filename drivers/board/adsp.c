@@ -1038,7 +1038,9 @@ step_mailbox(void)
 static LCK_MTX_DECLARE(dsp_lock, &adsp_lock_group);     /* the DSP being started or stopped */
 static bool rails_asked;                /* our request for its rails stands (until it asks for its own, or is shut down) */
 static bool dsp_started;
-static volatile bool adsp_bringup_done;
+extern volatile int hakios_mpss_state;
+static volatile bool adsp_step7_done;
+static volatile bool mpss_sm8735_active;
 static bool stopped_by_its_word;
 static uint32_t our_item;
 static bool smp2p_agreed, smp2p_restart_acks, smp2p_restart_acked;
@@ -3828,7 +3830,11 @@ run_steps(void)
 		}
 		tell("adsp: step %u: done\n", step);
 		done = step;
+		if (step == 7) {
+			adsp_step7_done = true;
+		}
 	}
+	adsp_step7_done = true;
 	step = done;
 	new_from = STEPS + 1;
 	steps_over(done);
@@ -3884,6 +3890,11 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 		tell("adsp: THE AUDIO DSP IS UP AND LINKED, its audio services %s, %llu ms after the kernel began on it (the "
 		    "root's waited for included): node %u, %u services; it stays on\n",
 		    spf_up ? "up (SPF/GPR)" : (audio_up ? "up (APR)" : "not up"), (now_us() - began) / 1000, qrtr_peer, services);
+		if (mpss_sm8735_active) {
+			for (unsigned w = 0; w < 150 && hakios_mpss_state == 0; w++) {
+				sleep_ms(100);
+			}
+		}
 		if (spf_up) {
 			adsp_spf_start();
 		} else {
@@ -3897,7 +3908,7 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 		tell("adsp: THE AUDIO DSP DID NOT COME UP: step %u failed (%s); see the kernel's own log for the steps\n", step + 1,
 		    last_write);
 	}
-	adsp_bringup_done = true;
+	adsp_step7_done = true;
 	thread_terminate(current_thread());
 }
 
