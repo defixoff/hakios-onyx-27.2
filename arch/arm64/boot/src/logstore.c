@@ -115,12 +115,19 @@ static int hc_list_is_uefis(void);
 static int hc_log_skips;                /* logs not written this run (said twice at most) */
 static void hc_print_state(const char *when);
 static void hc_take_back(const char *when);
+static efi_block_io *block_find_log_partition(uint64_t *lba_out, uint64_t *blocks_out);
 
 static void
 write_logs(const char *klog, uint64_t klog_len)
 {
+	uint64_t lba_base = 0, part_blocks = 0;
 	efi_block_io *bio = find_log_partition();
 
+	if (bio != NULL) {
+		part_blocks = bio->media->last_block + 1;
+	} else {
+		bio = block_find_log_partition(&lba_base, &part_blocks);
+	}
 
 	compose_logs(klog, klog_len);
 	if (bio == NULL) {
@@ -139,13 +146,13 @@ write_logs(const char *klog, uint64_t klog_len)
 	int same = 0;
 
 	/*
-	 * Nothing past the partition's end: the log is written from its first block, and a logdump smaller than the
+	 * Nothing past the partition's end: the log is written from its first block, and a log partition smaller than the
 	 * log (or a medium that says its blocks are of no size) is not written at all rather than written beyond.
 	 */
-	if (bs == 0 || bio->media->last_block >= ~0ULL / bs ||
-	    (len = (staged_len + 1 + bs - 1) / bs * bs) > (bio->media->last_block + 1) * bs) {
-		print("log: NOT WRITTEN to logdump: %d bytes, the partition has %d blocks of %d\n", staged_len + 1,
-		    bio->media->last_block + 1, bs);
+	if (bs == 0 || part_blocks == 0 || part_blocks >= ~0ULL / bs ||
+	    (len = (staged_len + 1 + bs - 1) / bs * bs) > part_blocks * bs) {
+		print("log: NOT WRITTEN to log partition: %d bytes, the partition has %d blocks of %d\n", staged_len + 1,
+		    part_blocks, bs);
 		compose_logs(klog, klog_len);
 		return;
 	}
@@ -153,12 +160,12 @@ write_logs(const char *klog, uint64_t klog_len)
 	if (!hc_list_is_uefis()) {
 		if (hc_log_skips++ < 2) {
 			hc_print_state("log not written");
-			print("log: NOT WRITTEN to logdump: UEFI's transfer list is not the one in the controller\n");
+			print("log: NOT WRITTEN to log partition: UEFI's transfer list is not the one in the controller\n");
 		}
 		compose_logs(klog, klog_len);
 		return;
 	}
-	ws = bio->write_blocks(bio, bio->media->media_id, 0, len, out_buf);
+	ws = bio->write_blocks(bio, bio->media->media_id, lba_base, len, out_buf);
 
 	if (!EFI_ERROR(ws)) {
 		/*
@@ -174,11 +181,11 @@ write_logs(const char *klog, uint64_t klog_len)
 		 * the copy the host fetches over USB, not into the partition, which already has the rest.
 		 */
 		if (len <= sizeof(block_buffer)) {
-			rs = bio->read_blocks(bio, bio->media->media_id, 0, len, block_buffer);
+			rs = bio->read_blocks(bio, bio->media->media_id, lba_base, len, block_buffer);
 			same = !EFI_ERROR(rs) && memcmp(block_buffer, out_buf, len) == 0;
 		}
 	}
-	print("log: %d bytes written to logdump (%x), flushed (%x), read back %s (%x)\n", len, ws, fs,
+	print("log: %d bytes written to log partition (lba %d, %x), flushed (%x), read back %s (%x)\n", len, lba_base, ws, fs,
 	    EFI_ERROR(ws) ? "not tried" : EFI_ERROR(fs) ? "not tried: the flush FAILED" : same ? "the same" : "DIFFERENT", rs);
 	compose_logs(klog, klog_len);
 }

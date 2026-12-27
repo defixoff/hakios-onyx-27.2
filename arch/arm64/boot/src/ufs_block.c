@@ -35,6 +35,34 @@ static int block_write_part = -1;       /* the only partition a write may reach;
 static int block_dsu_part = -1;         /* the DSU image's entry (BLOCK_PART_DSU); -1: none */
 static uint64_t block_writes, block_writes_refused, block_write_bytes;
 
+/* Fallback for boards (like onyx) where UEFI omits EFI_PARTITION_INFO_PROTOCOL and partitions
+ * are discovered via raw GPT in block_gpt_fallback(): look up logdump or rawdump by ASCII name. */
+static efi_block_io *
+block_find_log_partition(uint64_t *lba_out, uint64_t *blocks_out)
+{
+	static const char *const names[] = { "logdump", "rawdump" };
+
+	for (unsigned n = 0; n < 2; n++) {
+		const char *want = names[n];
+		for (uint32_t i = 0; i < block_parts_kept; i++) {
+			if (block_part_kept[i].flags & BLOCK_PART_UNIT) {
+				continue;
+			}
+			const char *got = block_shared.part[i].name;
+			unsigned k = 0;
+			while (want[k] != 0 && got[k] == want[k]) {
+				k++;
+			}
+			if (want[k] == 0 && got[k] == 0 && block_bios[i] != NULL && !block_bios[i]->media->read_only) {
+				*lba_out = (block_part_kept[i].flags & BLOCK_PART_RAW_GPT) ? block_part_kept[i].start_lba : 0;
+				*blocks_out = block_part_kept[i].blocks;
+				return block_bios[i];
+			}
+		}
+	}
+	return NULL;
+}
+
 /* the bytes of a device path before its end node */
 static uint64_t
 device_path_bytes(const efi_device_path *dp)
