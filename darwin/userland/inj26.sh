@@ -82,6 +82,8 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-console.dylib -o "$O/libhak
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-poster.dylib -framework CoreFoundation -lobjc -o "$O/libhakios-poster.dylib" "$RN/../components/wallpaper/inject_poster.c"
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-heicpng.dylib -framework CoreFoundation -framework ImageIO -o "$O/libhakios-heicpng.dylib" "$RN/../components/wallpaper/inject_heicpng.c"
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-storage.dylib -o "$O/libhakios-storage.dylib" "$RN/../components/storage/storage_sizes.c"
+# spaceattributiond sleeps in place of being started again every 10 s (components/storage/space_idle.m, from ios-hyper 0125590)
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-spaceidle.dylib -framework Foundation -lobjc -o "$O/libhakios-spaceidle.dylib" "$RN/../components/storage/space_idle.m"
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-wallpaper.dylib -framework Foundation -framework QuartzCore -framework CoreGraphics -lobjc -o "$O/libhakios-wallpaper.dylib" "$RN/../components/wallpaper/inject_wallpaper.m"
 # BlueTool: bluetoothd's "boot" and "init" answered by what the kernel did with the WCN6750's Bluetooth
 # (darwin/userland/inject_bluetool.c)

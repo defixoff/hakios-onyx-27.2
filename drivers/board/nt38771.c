@@ -1996,9 +1996,12 @@ onyx_touch_poll_loop(uint32_t default_poll_us)
 	printf("onyx-touch: polling THP(0x31500) + 0x31400 every %u us (thresh=%d, TE/GPIO78 preserved)\n",
 	    poll_us, thresh);
 	uint8_t thp_hdr[18];
-	uint64_t active_until = 0;
+	uint8_t col_pkt[2 * ONYX_NVT_THP_Y + 2];
+	uint64_t active_until = 0, last_full_us = 0;
 	uint64_t spi_max_us = 0;
-	uint32_t win_ok = 0;
+	uint32_t win_ok = 0, lite_skips = 0;
+	int32_t wake_thresh = thresh / 2;
+	if (wake_thresh < 40) wake_thresh = 40;
 	for (;;) {
 		if (!hakios_backlight_is_on()) {
 			delay_for_interval(200000u, NSEC_PER_USEC);
@@ -2008,18 +2011,58 @@ onyx_touch_poll_loop(uint32_t default_poll_us)
 		/* GPIO78 is shared with MDP TE/vsync: read-only hint, never rely on edge alone. */
 		bool asserted = !onyx_gpio_get(ONYX_PIN_IRQ);
 		bool skip_full = false;
+		bool any_down_pre = false;
+		for (unsigned id = 0; id < ONYX_NVT_MAX_TOUCHES; id++) {
+			if (onyx_contact[id].down) {
+				any_down_pre = true;
+				break;
+			}
+		}
 
 		polls++;
 		/* Phase 1: 16-byte header-only SPI check (~90x fewer bytes than full 1468B frame).
-		 * If seq has not advanced since last frame, skip the 1452-byte grid transfer completely. */
+		 * If seq has not advanced since last frame, skip the 1452-byte grid transfer completely.
+		 * When idle (no finger down), sample 6 sparse columns (~3x fewer bytes) and skip the full
+		 * grid if no cell exceeds wake_thresh (with a full sanity scan every 2 s). */
 		if (seq_init && onyx_nvt_read(ONYX_NVT_THP_BUF, thp_hdr, 17)) {
 			const uint8_t *h = thp_hdr + 1;
 			if (h[0] == 0xa5 && h[1] == 0x5c) {
 				uint16_t hdr_seq = (uint16_t)(h[2] | ((uint16_t)h[3] << 8));
+				uint16_t crc = (uint16_t)(h[4] | ((uint16_t)h[5] << 8));
+				uint16_t crc_inv = (uint16_t)(h[12] | ((uint16_t)h[13] << 8));
+				uint32_t magic = onyx_le32(h + 8);
 				if (hdr_seq == last_seq) {
 					onyx_thp_same_seq++;
 					reads++;
 					skip_full = true;
+				} else if (!any_down_pre && (looked - last_full_us < 2000000ULL) &&
+				    (magic == 0x01fb || magic == 0x0509) && ((crc ^ 0xffffU) == crc_inv)) {
+					bool touched = false;
+					static const uint8_t sparse_cols[] = { 1, 4, 7, 10, 13, 16 };
+					for (unsigned ci = 0; ci < sizeof(sparse_cols) && !touched; ci++) {
+						uint32_t col_addr = ONYX_NVT_THP_BUF + ONYX_NVT_THP_HDR +
+						    (uint32_t)sparse_cols[ci] * (2u * ONYX_NVT_THP_Y);
+						if (!onyx_nvt_read(col_addr, col_pkt, 2u * ONYX_NVT_THP_Y + 1u)) {
+							touched = true;
+							break;
+						}
+						const uint8_t *cd = col_pkt + 1;
+						for (unsigned y = 0; y < ONYX_NVT_THP_Y; y++) {
+							int16_t v = (int16_t)((uint16_t)cd[2u * y] | ((uint16_t)cd[2u * y + 1u] << 8));
+							if (v >= wake_thresh && v <= 12000) {
+								touched = true;
+								break;
+							}
+						}
+					}
+					if (!touched) {
+						last_seq = hdr_seq;
+						onyx_thp_ok++;
+						lite_skips++;
+						reads++;
+						win_ok++;
+						skip_full = true;
+					}
 				}
 			}
 		}
@@ -2029,11 +2072,12 @@ onyx_touch_poll_loop(uint32_t default_poll_us)
 			    onyx_thp_process(thp_pkt + 1, thresh, &last_seq, &seq_init, &touches)) {
 				uint64_t spi_dt = onyx_micros_now() - spi_t0;
 				if (spi_dt > spi_max_us) spi_max_us = spi_dt;
+				last_full_us = looked;
 				reads++;
 				win_ok++;
 				if (!thp_announced) {
 					thp_announced = true;
-					printf("onyx-touch: live THP 18x39 tracking active (seq=%#x, hdr-fast=1)\n", last_seq);
+					printf("onyx-touch: live THP 18x39 tracking active (seq=%#x, hdr-fast=1, lite=1)\n", last_seq);
 				}
 			} else if (onyx_nvt_read(ONYX_NVT_EVENT, report, sizeof(report))) {
 				uint64_t read_at = onyx_micros_now();
@@ -2048,18 +2092,19 @@ onyx_touch_poll_loop(uint32_t default_poll_us)
 		}
 		before = looked;
 		if (polls % (30 * (1000000 / poll_us)) == 0) {
-			printf("onyx-touch: %u reads in %u polls, %u pts, irq=%u (ok=%u same=%u win=%u crc_bad=%u hdr_bad=%u max_v=%d spi=%lluus moves_slow=%u/%u seq=%#x)\n",
+			printf("onyx-touch: %u reads in %u polls, %u pts, irq=%u (ok=%u same=%u lite=%u win=%u crc_bad=%u hdr_bad=%u max_v=%d spi=%lluus moves_slow=%u/%u seq=%#x)\n",
 			    reads, polls, touches, onyx_gpio_get(ONYX_PIN_IRQ),
-			    onyx_thp_ok, onyx_thp_same_seq, win_ok, onyx_thp_crc_bad, onyx_thp_hdr_bad, onyx_thp_max_v,
+			    onyx_thp_ok, onyx_thp_same_seq, lite_skips, win_ok, onyx_thp_crc_bad, onyx_thp_hdr_bad, onyx_thp_max_v,
 			    (unsigned long long)spi_max_us, onyx_move_slow, onyx_move_total, last_seq);
 			onyx_thp_max_v = 0;
 			spi_max_us = 0;
 			win_ok = 0;
+			lite_skips = 0;
 			onyx_move_slow = 0;
 			onyx_move_total = 0;
 		}
 		{
-			/* Adaptive polling: 2000 us while touching + 250 ms tail for instant double-taps/typing, poll_us while idle. */
+			/* Adaptive polling: 1500 us while touching + 350 ms tail for instant double-taps/typing, 16 ms lite scan while idle. */
 			bool any_down = false;
 			for (unsigned id = 0; id < ONYX_NVT_MAX_TOUCHES; id++) {
 				if (onyx_contact[id].down) {
@@ -2069,7 +2114,6 @@ onyx_touch_poll_loop(uint32_t default_poll_us)
 			}
 			uint64_t now_us = onyx_micros_now();
 			if (any_down) {
-				hakios_cpufreq_hint();
 				active_until = now_us + 350000ULL;
 			}
 			bool hot = any_down || (now_us < active_until);

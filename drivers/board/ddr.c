@@ -276,13 +276,12 @@ ddr_adapt_thread(__unused void *arg, __unused wait_result_t wr)
 	uint32_t idle_vote = DDR_IDLE_DEFAULT, sleep_vote = DDR_SLEEP_DEFAULT;
 	uint32_t quiet_ticks = 0, votes = 0;
 	uint64_t ms_hi = 0, ms_idle = 0, ms_sleep = 0;
-	uint64_t then = mach_absolute_time(), said = then, thirty_s = 0;
+	uint64_t then = mach_absolute_time(), said = then;
 
 	PE_parse_boot_argn("ddr_idle", &idle_vote, sizeof(idle_vote));
 	PE_parse_boot_argn("ddr_sleep", &sleep_vote, sizeof(sleep_vote));
 	idle_vote = MIN(idle_vote, ddr_hi_vote);
 	sleep_vote = MIN(sleep_vote, idle_vote);
-	nanoseconds_to_absolutetime(30ULL * NSEC_PER_SEC, &thirty_s);
 	tell("ddr: adaptive mode on (hi=%u idle=%u sleep=%u)\n", ddr_hi_vote, idle_vote, sleep_vote);
 
 	for (;;) {
@@ -337,13 +336,18 @@ ddr_adapt_thread(__unused void *arg, __unused wait_result_t wr)
 			ddr_cur_vote = want;
 			votes++;
 		}
-		if (now - said >= thirty_s) {
-			printf("ddr: gov: 30s votes=%u cur=%u (hi=%llums idle=%llums sleep=%llums)\n",
-			    votes, ddr_cur_vote, (unsigned long long)ms_hi,
-			    (unsigned long long)ms_idle, (unsigned long long)ms_sleep);
-			votes = 0;
-			ms_hi = ms_idle = ms_sleep = 0;
-			said = now;
+		{
+			uint64_t said_ns = 0;
+
+			absolutetime_to_nanoseconds(now - said, &said_ns);
+			if (said_ns >= 30ULL * NSEC_PER_SEC) {
+				tell("ddr: gov: 30s votes=%u cur=%u (hi=%llums idle=%llums sleep=%llums)\n",
+				    votes, ddr_cur_vote, (unsigned long long)ms_hi,
+				    (unsigned long long)ms_idle, (unsigned long long)ms_sleep);
+				votes = 0;
+				ms_hi = ms_idle = ms_sleep = 0;
+				said = now;
+			}
 		}
 	}
 	thread_terminate(current_thread());

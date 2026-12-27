@@ -435,6 +435,8 @@ done
 echo "/hakios/lib/libhakios-poster.dylib PosterBoard" >> $T/etc/inject.conf
 # CollectionsPoster, the WallpaperKit extension that draws the collections poster (src: components/wallpaper/inject_wallpaper.m)
 echo "/hakios/lib/libhakios-wallpaper.dylib CollectionsPoster" >> $T/etc/inject.conf
+# spaceattributiond: without APFS clone mapping it exits at once and launchd restarts it every 10 s (components/storage/space_idle.m)
+echo "/hakios/lib/libhakios-spaceidle.dylib spaceattributiond" >> $T/etc/inject.conf
 # BlueTool: the job bluetoothd asks to boot its controller, which here the kernel boots (bsd/dev/board/bt_wcn6750.c, bt=2):
 # answered by the kernel's kern.hakios.bt_state (src: darwin/userland/inject_bluetool.c)
 echo "/hakios/lib/libhakios-bluetool.dylib BlueTool" >> $T/etc/inject.conf

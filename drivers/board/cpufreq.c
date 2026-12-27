@@ -482,21 +482,29 @@ static bool park_adapt_wanted;
  * (tour warm2, 25.11). Up at the next look (PARK_MS) after the hint, down as before once the hints stop.
  */
 #define GOV_HINT_MS             200
+#define GOV_TOUCH_MS            250
+#define GOV_TOUCH_FRESH_MS      80
+#define GOV_LIVE_BUSY           15              /* cluster must be >= 15% busy to receive motion floor */
 /*
- * The top speed itself: the Control Center opened and closed for 120 s, the floor changed every 10 s in the same boot
- * (sysctl, tour govab, 27.11): at 100 % 62.1 frames a second and 11 seconds of 41 under 55; at 80 % 59.9 and 19 of 52 --
- * SpringBoard's main thread works the whole of each frame of the opening (19-20 ms of every 20) and goes as fast as its
- * core. The panel's thermal limits (LMh) still have the last word on a hot phone.
+ * Smart per-cluster motion floor (80% of top speed, applied only to clusters that are actually busy >= 15%
+ * or on a fresh touch for non-prime clusters; idle clusters stay at min OPP). Heavy bursts (most >= GOV_UP_BUSY
+ * or late frames during motion) immediately scale to 100% cap.
  */
-#define GOV_HINT_PCT            100
+#define GOV_HINT_PCT            80
 /* (boot-arg gov_hint_pct=N and sysctl kern.hakios.gov_hint_pct: another floor while the interface moves, 0 to 100 -- for
  * an A/B in one boot, the governor taking a change at its next look) */
 static uint32_t gov_hint_pct = GOV_HINT_PCT;
 SYSCTL_DECL(_kern_hakios);
 SYSCTL_UINT(_kern_hakios, OID_AUTO, gov_hint_pct, CTLFLAG_RW | CTLFLAG_LOCKED, &gov_hint_pct, 0,
     "the governed groups' floor while the interface moves, in % of their top speed");
-static uint64_t gov_hint_at;            /* mach_absolute_time() of the last hint */
+extern uint64_t hakios_touch_last;              /* board/input.c */
+__attribute__((weak)) extern volatile uint64_t hakios_picture_moved; /* MiniIOMobileFramebuffer.cpp */
+__attribute__((weak)) extern volatile uint32_t hakios_frames_late;   /* MiniIOMobileFramebuffer.cpp */
+static uint64_t gov_hint_at;            /* mach_absolute_time() of the last explicit hint */
 static uint64_t gov_hint_span;          /* GOV_HINT_MS in absolute time */
+static uint64_t gov_touch_span;         /* GOV_TOUCH_MS in absolute time */
+static uint64_t gov_fresh_span;         /* GOV_TOUCH_FRESH_MS in absolute time */
+static uint32_t gov_late_prev;
 static uint32_t gov_hinted;             /* looks under a hint since the last line in the log */
 static struct gov_group {
 	vm_offset_t base;               /* 0: not governed */
@@ -594,13 +602,24 @@ hakios_cpufreq_gov_active(void)
 	return gov_on;
 }
 
+static bool
+gov_is_recent(uint64_t now, uint64_t ts, uint64_t span)
+{
+	return ts != 0 && span != 0 && (ts >= now || now - ts < span);
+}
+
 bool hakios_cpufreq_is_moving(void);
 bool
 hakios_cpufreq_is_moving(void)
 {
+	const uint64_t now = mach_absolute_time();
+	const uint64_t touch = hakios_touch_last;
+	const uint64_t pic = &hakios_picture_moved != NULL ? hakios_picture_moved : 0;
 	const uint64_t hint = os_atomic_load(&gov_hint_at, relaxed);
 
-	return hint != 0 && gov_hint_span != 0 && mach_absolute_time() - hint < gov_hint_span;
+	return gov_is_recent(now, touch, gov_touch_span) ||
+	       gov_is_recent(now, pic, gov_hint_span) ||
+	       gov_is_recent(now, hint, gov_hint_span);
 }
 
 /* a look: BUSY the share of the last look each core was busy, in percent */
@@ -609,9 +628,18 @@ gov_look(const uint32_t *busy)
 {
 	const bool screen_on = hakios_backlight_is_on();
 	const uint32_t guard = hakios_thermal_guard();
+	const uint64_t now = mach_absolute_time();
+	const uint64_t touch = hakios_touch_last;
+	const uint64_t pic = &hakios_picture_moved != NULL ? hakios_picture_moved : 0;
 	const uint64_t hint = os_atomic_load(&gov_hint_at, relaxed);
-	const bool moving = screen_on && hint != 0 && mach_absolute_time() - hint < gov_hint_span;
+	const bool touched = screen_on && gov_is_recent(now, touch, gov_touch_span);
+	const bool fresh_touch = screen_on && gov_is_recent(now, touch, gov_fresh_span);
+	const bool moving = touched || (screen_on && (gov_is_recent(now, pic, gov_hint_span) ||
+	    gov_is_recent(now, hint, gov_hint_span)));
+	const uint32_t late_now = &hakios_frames_late != NULL ? hakios_frames_late : 0;
+	const bool late_boost = moving && late_now != gov_late_prev;
 
+	gov_late_prev = late_now;
 	gov_hinted += moving;
 	for (uint32_t d = 0; d < CPUFREQ_GROUPS; d++) {
 		struct gov_group *g = &gov[d];
@@ -643,12 +671,12 @@ gov_look(const uint32_t *busy)
 		if (!screen_on && cap > g->top / 2) {
 			cap = g->top / 2;
 		}
-		if (moving) {
-			/* When warm (guard >= 2), trim idle-swipe floor to 80% of cap so light scrolling
-			 * stays cool while heavy frames (most >= GOV_UP_BUSY) still hit full cap. */
-			uint32_t floor_r = g->hint_row;
-			if (guard >= 2 && floor_r > (cap * 4u) / 5u) {
-				floor_r = (cap * 4u) / 5u;
+		/* Apply motion floor ONLY to clusters doing real work (>= GOV_LIVE_BUSY) or non-prime
+		 * clusters during a fresh touch. Completely idle clusters stay at min OPP to save power & heat. */
+		if (moving && (most >= GOV_LIVE_BUSY || (fresh_touch && d < 3))) {
+			uint32_t floor_r = late_boost ? cap : g->hint_row;
+			if (!late_boost && guard >= 2 && floor_r > (cap * 3u) / 4u) {
+				floor_r = (cap * 3u) / 4u;
 			}
 			if (want < floor_r) {
 				want = floor_r;
@@ -738,6 +766,8 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 	}
 	nanoseconds_to_absolutetime(10 * NSEC_PER_SEC, &ten);
 	nanoseconds_to_absolutetime(GOV_HINT_MS * NSEC_PER_MSEC, &gov_hint_span);
+	nanoseconds_to_absolutetime(GOV_TOUCH_MS * NSEC_PER_MSEC, &gov_touch_span);
+	nanoseconds_to_absolutetime(GOV_TOUCH_FRESH_MS * NSEC_PER_MSEC, &gov_fresh_span);
 	nanoseconds_to_absolutetime(20ULL * NSEC_PER_SEC, &thermal_hold_span);
 	parked = parking;
 	cur_mask = parking ? big : all;

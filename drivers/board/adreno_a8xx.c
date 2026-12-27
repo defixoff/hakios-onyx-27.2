@@ -1930,10 +1930,23 @@ static volatile uint64_t a8xx_total_ticks;
 static volatile uint64_t a8xx_longest_ticks;
 static volatile uint32_t a8xx_gov_submissions;
 static volatile bool a8xx_gov_resting;
+static volatile bool a8xx_gov_active;
 static volatile bool a8xx_gov_running;
 static volatile bool a8xx_gov_stop;
 static uint32_t a8xx_gov_event;
 static uint32_t a8xx_gov_on = 1;
+
+extern uint64_t hakios_touch_last;
+extern bool hakios_cpufreq_is_moving(void);
+__attribute__((weak)) extern uint32_t hakios_thermal_warm(void);
+
+void
+hakios_a8xx_touched(void)
+{
+	if (a8xx_gov_resting) {
+		thread_wakeup((event_t)&a8xx_gov_event);
+	}
+}
 
 static uint32_t
 a8xx_bw_for_opp(uint32_t opp)
@@ -3079,35 +3092,50 @@ hakios_a8xx_core_mhz(void)
 bool
 hakios_a8xx_is_busy(void)
 {
-	return gpu_kept && core_is_on && !a8xx_gov_resting;
+	return gpu_kept && core_is_on && !a8xx_gov_resting && a8xx_gov_active;
+}
+
+static bool
+a8xx_gov_touched(uint64_t now, uint32_t touch_ms)
+{
+	uint64_t last = hakios_touch_last, span;
+
+	if (touch_ms == 0 || last == 0) {
+		return false;
+	}
+	nanoseconds_to_absolutetime((uint64_t)MIN(touch_ms, 2000u) * NSEC_PER_MSEC, &span);
+	return last >= now || now - last < span;
 }
 
 /*
  * Dynamic GPU frequency/BW governor for Adreno 825 (boot-arg gpu8_gov=0: off, stays at adreno_speed).
- * Ported from ios-hyper adreno_gen8.c: rests at OPP1 (264 MHz, low BW) after 300 ms idle or screen off,
- * wakes immediately on next submission at gpu8_wake_mhz (937 MHz / OPP8), tracks utilization (50% target,
- * 85% jump) + per-frame latency (gpu8_frame_us=4000), and respects hakios_thermal_guard() ceiling.
+ * Rests at OPP1 (264 MHz, low BW) quickly when idle (110 ms without touch/motion, 300 ms during interaction)
+ * or screen off; wakes to gpu8_wake_mhz (937 MHz) on touch/motion, or gently to OPP2 (362 MHz) on tiny
+ * background submissions; tracks utilization (thermal-aware 55/68/80% target, 85% jump) + per-frame latency
+ * (gpu8_frame_us=3000), and respects hakios_thermal_guard() ceiling.
  */
 static void
 a8xx_gov_thread(__unused void *param, __unused wait_result_t wr)
 {
-	uint32_t look_ms = 16, wake_mhz = 937, frame_us = 3000;
+	uint32_t look_ms = 16, wake_mhz = 937, frame_us = 3000, touch_ms = 250;
 	uint32_t top = core_top_opp >= 1 && core_top_opp < A8XX_SPEED_COUNT ? core_top_opp : 11;
-	uint32_t least_opp = MIN(top, 4u); /* OPP4 = 644 MHz while actively drawing at 120 Hz; OPP1 = 264 MHz at rest */
+	uint32_t least_opp = MIN(top, 4u); /* OPP4 = 644 MHz while actively touching/animating; OPP2 = 362 MHz otherwise; OPP1 = 264 MHz at rest */
 	uint32_t at = core_opp, wake_opp = 8, votes = 0, quiet_looks = 0, down = 0, down_most = 0;
 	uint32_t frame_raised = 0, submitted = a8xx_gov_submissions;
 	uint32_t ms_at[A8XX_SPEED_COUNT] = { 0 };
 	uint64_t ticks_prev = a8xx_total_ticks, then = mach_absolute_time(), said = then, worked_us = 0;
-	uint32_t idle_looks, down_looks;
+	uint32_t idle_looks, idle_quiet_looks, down_looks;
 
 	PE_parse_boot_argn("gpu8_look_ms", &look_ms, sizeof(look_ms));
 	PE_parse_boot_argn("gpu8_wake_mhz", &wake_mhz, sizeof(wake_mhz));
 	PE_parse_boot_argn("gpu8_frame_us", &frame_us, sizeof(frame_us));
+	PE_parse_boot_argn("gpu8_touch_ms", &touch_ms, sizeof(touch_ms));
 	if (look_ms < 4 || look_ms > 200) {
 		look_ms = 16;
 	}
 	idle_looks = (300u + look_ms - 1u) / look_ms;
-	down_looks = (200u + look_ms - 1u) / look_ms;
+	idle_quiet_looks = (110u + look_ms - 1u) / look_ms;
+	down_looks = (160u + look_ms - 1u) / look_ms;
 	for (uint32_t i = 1; i < A8XX_SPEED_COUNT; i++) {
 		if (a8xx_speeds[i].khz / 1000u >= wake_mhz) {
 			wake_opp = i;
@@ -3117,19 +3145,23 @@ a8xx_gov_thread(__unused void *param, __unused wait_result_t wr)
 
 	a8xx_gov_running = true;
 	a8xx_hfi_quiet = true;
-	printf("adreno: gov: on (rest %u MHz, least %u MHz, wake %u MHz, top %u MHz, look %u ms, frame %u us)\n",
+	printf("adreno: gov: on (rest %u MHz, least %u MHz, wake %u MHz, top %u MHz, look %u ms, frame %u us, touch %u ms)\n",
 	    a8xx_speeds[1].khz / 1000u, a8xx_speeds[least_opp].khz / 1000u,
-	    a8xx_speeds[wake_opp].khz / 1000u, a8xx_speeds[top].khz / 1000u, look_ms, frame_us);
+	    a8xx_speeds[wake_opp].khz / 1000u, a8xx_speeds[top].khz / 1000u, look_ms, frame_us, touch_ms);
 
 	for (;;) {
 		uint64_t now, dt_ns = 0, dt_us, busy_us, longest_us;
-		uint32_t guard, cap, sub_now, load, want, need;
-		bool rested = false, screen_on = hakios_backlight_is_on();
+		uint32_t guard, cap, sub_now, load, want, need, warm, eff_least, eff_idle, load_target;
+		bool rested = false, screen_on = hakios_backlight_is_on(), touched, moving;
 
 		if (a8xx_gov_stop || !gpu_kept || !core_is_on) {
 			break;
 		}
-		if (!screen_on || quiet_looks >= idle_looks) {
+		now = mach_absolute_time();
+		touched = screen_on && a8xx_gov_touched(now, touch_ms);
+		moving = screen_on && hakios_cpufreq_is_moving();
+		eff_idle = (touched || moving) ? idle_looks : idle_quiet_looks;
+		if (!screen_on || (!touched && quiet_looks >= eff_idle)) {
 			if (at != 1u) {
 				if (!a8xx_set_speed(1u)) {
 					break;
@@ -3137,10 +3169,12 @@ a8xx_gov_thread(__unused void *param, __unused wait_result_t wr)
 				at = 1u;
 				votes++;
 			}
+			a8xx_gov_active = false;
 			a8xx_gov_resting = true;
 			__asm__ volatile ("dmb ish");
 			assert_wait_timeout((event_t)&a8xx_gov_event, THREAD_UNINT, 30000u, NSEC_PER_MSEC);
-			if (a8xx_gov_stop || (hakios_backlight_is_on() && a8xx_gov_submissions != submitted)) {
+			if (a8xx_gov_stop || (hakios_backlight_is_on() &&
+			    (a8xx_gov_submissions != submitted || a8xx_gov_touched(mach_absolute_time(), touch_ms)))) {
 				clear_wait(current_thread(), THREAD_AWAKENED);
 			}
 			thread_block(THREAD_CONTINUE_NULL);
@@ -3176,24 +3210,47 @@ a8xx_gov_thread(__unused void *param, __unused wait_result_t wr)
 
 		sub_now = a8xx_gov_submissions;
 		screen_on = hakios_backlight_is_on();
+		touched = screen_on && a8xx_gov_touched(now, touch_ms);
+		moving = screen_on && hakios_cpufreq_is_moving();
+		warm = hakios_thermal_warm != NULL ? hakios_thermal_warm() : 0u;
 		guard = hakios_thermal_guard();
 		/* Gentle GPU ceiling trim: 0..9 guard trims at most 5 OPPs (1150 -> 763 MHz) so 120 Hz UI never chokes at 510 MHz */
 		{
 			uint32_t trim = (guard + 1u) / 2u;
 			cap = top > trim ? top - trim : 1u;
 		}
-		if (cap < MIN(top, least_opp)) {
-			cap = MIN(top, least_opp);
+		eff_least = (touched || moving)
+		    ? (warm == 0u ? least_opp : (warm == 1u ? MIN(least_opp, 3u) : MIN(least_opp, 2u)))
+		    : MIN(top, 2u);
+		if (cap < MIN(top, eff_least)) {
+			cap = MIN(top, eff_least);
 		}
 
 		if (!screen_on) {
 			quiet_looks = idle_looks;
 			down = down_most = 0;
+			a8xx_gov_active = false;
+		} else if (sub_now == submitted && busy_us == 0 && touched && hakios_a8xx_gpu_done(gpu_fence)) {
+			/* Finger just touched the screen before the first frame arrives: pre-warm to wake_opp */
+			uint32_t target = MIN(cap, warm >= 2u ? least_opp : wake_opp);
+			quiet_looks = down = down_most = 0;
+			a8xx_gov_active = true;
+			if (at < target) {
+				if (!a8xx_set_speed(target)) {
+					break;
+				}
+				at = target;
+				votes++;
+			}
 		} else if (sub_now == submitted && busy_us == 0) {
 			if (hakios_a8xx_gpu_done(gpu_fence)) {
 				quiet_looks++;
+				if (quiet_looks >= 3u) {
+					a8xx_gov_active = false;
+				}
 			} else {
 				quiet_looks = 0;
+				a8xx_gov_active = true;
 				if (at != cap) {
 					if (!a8xx_set_speed(cap)) {
 						break;
@@ -3203,8 +3260,12 @@ a8xx_gov_thread(__unused void *param, __unused wait_result_t wr)
 				}
 			}
 		} else if (rested || quiet_looks >= idle_looks) {
-			uint32_t target = MIN(cap, wake_opp);
+			/* Wake fast on touch/motion, gently (OPP2 = 362 MHz) on background 1-3 Hz ticks */
+			uint32_t target = (touched || moving)
+			    ? MIN(cap, warm >= 2u ? least_opp : wake_opp)
+			    : MIN(cap, 2u);
 			quiet_looks = down = down_most = 0;
+			a8xx_gov_active = touched || moving || longest_us >= 2000u;
 			if (at != target) {
 				if (!a8xx_set_speed(target)) {
 					break;
@@ -3215,7 +3276,9 @@ a8xx_gov_thread(__unused void *param, __unused wait_result_t wr)
 		} else {
 			quiet_looks = 0;
 			load = dt_us != 0 ? (uint32_t)MIN(100u, busy_us * 100u / dt_us) : 0u;
-			need = (uint32_t)((uint64_t)(a8xx_speeds[at].khz / 1000u) * load / 50u);
+			load_target = warm == 0u ? 55u : (warm == 1u ? 68u : 80u);
+			a8xx_gov_active = touched || moving || load >= 10u || longest_us >= 2000u;
+			need = (uint32_t)((uint64_t)(a8xx_speeds[at].khz / 1000u) * load / load_target);
 			if (frame_us != 0 && longest_us > frame_us) {
 				uint32_t fneed = (uint32_t)MIN((uint64_t)(a8xx_speeds[at].khz / 1000u) * longest_us / frame_us, 100000u);
 				if (fneed > need) {
@@ -3223,10 +3286,13 @@ a8xx_gov_thread(__unused void *param, __unused wait_result_t wr)
 					frame_raised++;
 				}
 			}
-			for (want = MIN(cap, least_opp); want < cap && a8xx_speeds[want].khz / 1000u < need; want++) {
+			for (want = MIN(cap, eff_least); want < cap && a8xx_speeds[want].khz / 1000u < need; want++) {
 			}
 			if (load >= 85u) {
 				want = cap;
+			}
+			if (touched && want < MIN(cap, warm >= 2u ? least_opp : wake_opp)) {
+				want = MIN(cap, warm >= 2u ? least_opp : wake_opp);
 			}
 			if (want >= at || at > cap) {
 				down = down_most = 0;
@@ -3259,10 +3325,10 @@ a8xx_gov_thread(__unused void *param, __unused wait_result_t wr)
 					    a8xx_speeds[i].khz / 1000u, ms_at[i]);
 				}
 			}
-			printf("adreno: gov: %llus worked %llums votes=%u frame_up=%u(%uus) guard=%u cap=OPP%u MHz:ms%s\n",
+			printf("adreno: gov: %llus worked %llums votes=%u frame_up=%u(%uus) guard=%u warm=%u cap=OPP%u MHz:ms%s\n",
 			    (unsigned long long)(dt_ns / NSEC_PER_SEC),
 			    (unsigned long long)(worked_us / 1000u),
-			    votes, frame_raised, frame_us, guard, cap, line);
+			    votes, frame_raised, frame_us, guard, warm, cap, line);
 			bzero(ms_at, sizeof(ms_at));
 			worked_us = 0;
 			votes = 0;
@@ -3270,6 +3336,7 @@ a8xx_gov_thread(__unused void *param, __unused wait_result_t wr)
 			said = now;
 		}
 	}
+	a8xx_gov_active = false;
 	a8xx_gov_resting = false;
 	a8xx_gov_running = false;
 }

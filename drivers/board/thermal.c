@@ -108,6 +108,56 @@ static volatile uint32_t guard;                 /* 0..TH_GUARD_MOST */
 static uint32_t low_power_steps = 3;            /* low_power_steps=N: minimum holdback steps in Low Power Mode (ios-hyper 3470870) */
 static volatile uint32_t low_power;             /* 1 while iOS's Low Power Mode is on (kern.hakios.low_power) */
 static bool low_power_was;
+static int32_t skin_die_avg = TH_NONE;          /* 60s moving average of die temp (tenths of a degree) */
+static volatile int32_t skin_est = TH_NONE;     /* estimated skin temp (tenths of a degree) */
+static volatile uint32_t skin_warm;             /* 0 cool, 1 warm (>=37 C), 2 hot (>=41 C) */
+
+__attribute__((weak)) extern int hakios_battery_temperature(void);
+
+uint32_t hakios_thermal_warm(void);
+uint32_t
+hakios_thermal_warm(void)
+{
+	return skin_warm;
+}
+
+static void
+update_skin_warmth(int32_t die_t, uint32_t ms)
+{
+	int batt_c = hakios_battery_temperature != NULL ? hakios_battery_temperature() : -273;
+	int32_t batt_t = (batt_c >= 0 && batt_c <= 80) ? (int32_t)batt_c * 10 : TH_NONE;
+	int32_t part = (int32_t)(60000u / (ms != 0 ? ms : 1u));
+
+	if (die_t != TH_NONE) {
+		if (skin_die_avg == TH_NONE) {
+			skin_die_avg = die_t;
+		} else {
+			if (part < 1) {
+				part = 1;
+			}
+			int32_t delta = (die_t - skin_die_avg) / part;
+			if (delta == 0 && die_t != skin_die_avg) {
+				delta = die_t > skin_die_avg ? 1 : -1;
+			}
+			skin_die_avg += delta;
+		}
+	}
+	if (batt_t != TH_NONE) {
+		int32_t lead = (skin_die_avg != TH_NONE && skin_die_avg > batt_t) ? (skin_die_avg - batt_t) / 8 : 0;
+		if (lead > 50) {
+			lead = 50;
+		}
+		int32_t est = batt_t + lead;
+		skin_est = est;
+		if (est >= 410 || (skin_warm == 2u && est > 390)) {
+			skin_warm = 2u;
+		} else if (est >= 370 || (skin_warm >= 1u && est > 350)) {
+			skin_warm = 1u;
+		} else {
+			skin_warm = 0u;
+		}
+	}
+}
 
 #define HAKIOS_MMIO_SYNC
 #include "mmio.h"
@@ -290,6 +340,7 @@ th_thread(__unused void *argument, __unused wait_result_t result)
 		int32_t t = read_hottest(&which, &silent, &read_ok, &read_total);
 
 		hottest = t;
+		update_skin_warmth(t, period_ms);
 		tell_look(t, which);
 		if (guard_on) {
 			uint32_t gnext = th_next_step(guard, TH_GUARD_MOST, t, &guard_policy);
@@ -324,6 +375,10 @@ th_thread(__unused void *argument, __unused wait_result_t result)
 				in_force = now;
 			}
 			next = th_next_step(step, most, t, &in_force);
+			/* Proactive fast step-down above 88 C so boot/shader spikes never reach 95 C critical */
+			if (t >= 880 && next > step && next < most) {
+				next++;
+			}
 			/* Recover 2 steps per tick when clearly below clear threshold so UI regains peak clocks quickly */
 			if (next < step && next > 0 && t <= in_force.clear) {
 				next--;

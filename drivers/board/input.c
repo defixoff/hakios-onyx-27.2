@@ -193,11 +193,15 @@ touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_dri
 
 /* when a finger last touched the screen, in absolute time */
 uint64_t hakios_touch_last;
+__attribute__((weak)) extern void hakios_a8xx_touched(void);
 
 void
 hakios_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y)
 {
 	hakios_touch_last = mach_absolute_time();
+	if (hakios_a8xx_touched != NULL) {
+		hakios_a8xx_touched();
+	}
 	touch_post(type, finger, x, y, true);
 }
 
