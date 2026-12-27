@@ -58,3 +58,7 @@ qemu-kernel.log
 
 # portable RAM-only launcher kit (contains 4 GiB system.apfs and binaries)
 /final_build/
+
+# local working notes (never push)
+/HANDOFF.md
+/PLAN.md
