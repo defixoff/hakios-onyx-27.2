@@ -321,7 +321,13 @@ apply(uint32_t s)
 			row_now[d] = row;
 		}
 	}
-	hakios_backlight_set_cap(th_backlight_cap(s, most, 600));
+	/* Only dim the OLED backlight under sustained heavy throttling (upper half of steps) so normal
+	 * thermal adjustments never cause visible brightness pumping/flicker on video-mode DCS panels. */
+	{
+		uint32_t bl_step = (most > 2 && s > most / 2) ? (s - most / 2) : 0;
+		uint32_t bl_most = (most > 2) ? (most - most / 2) : most;
+		hakios_backlight_set_cap(th_backlight_cap(bl_step, bl_most, 600));
+	}
 }
 
 #define PERIOD_MS       1000

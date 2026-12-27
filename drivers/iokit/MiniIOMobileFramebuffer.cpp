@@ -222,9 +222,18 @@ bindDrawer(unsigned index, const char * who)
 }
 #define SWAP_QUEUE              2                       /* frames that may wait for the panel at most (fb_queue) */
 static TUNABLE(uint32_t, gQueue, "fb_queue", 2);
+static TUNABLE(uint32_t, gScanout, "fb_scanout", 1);
 static inline unsigned
 swapQueue(void)
 {
+	/*
+	 * With direct scanout (fb_scanout=1), the window server rotates 3 surfaces: with 2 swaps queued,
+	 * it begins rendering into the surface the DPU is still scanning out, causing visible flicker on
+	 * every animation (same fix as ios-onyx gDirect). Cap queued swaps to 1 when scanout is active.
+	 */
+	if (gScanout) {
+		return 1;
+	}
 	return gQueue >= 1 && gQueue <= SWAP_QUEUE ? gQueue : 1;
 }
 /*
@@ -281,7 +290,6 @@ static TUNABLE(uint32_t, gFlip, "fb_flip", 1);
  * presenter 2-4 ms of a frame on the A78s (its helpers on several of them at once, above the interface's threads) and
  * kept the kernel at a second of processor time in two; the phone ran at 85 C, its cores held at 1.2-1.5 GHz.
  */
-static TUNABLE(uint32_t, gScanout, "fb_scanout", 1);
 /* Boot-arg fb_scanout_smmu=1 (ported from 16.5 onyx): program APPS SMMU stream 0x800 so DPU VIG0
  * can scan out ANY scattered >4GB RAM IOSurface directly via 32-bit IOVA slots (0x10000000..), while keeping low 4GB 1:1. */
 static TUNABLE(uint32_t, gScanoutSmmu, "fb_scanout_smmu", 1);
