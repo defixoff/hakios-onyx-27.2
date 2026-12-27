@@ -2404,16 +2404,10 @@ cam8_stage6_stream(const struct cam8_sensor_cfg *cfg, struct i2c_gpio *bus, vm_o
 			writing = c;
 			last_change = now;
 		}
-		if (now - last_change > tick) {
-			say("cam8: stream (%s): no new frame for 1 s (frames=%u consumed=0x%x writing=%d) -- stalled\n",
+		if (now - last_change > tick * 2u) {
+			say("cam8: stream (%s): no new frame for 2 s (frames=%u consumed=0x%x writing=%d) -- stalled (will recover)\n",
 			    cfg->chip, frames, consumed, writing);
 			cam8_stage5_diag("stream stall", lite, phy);
-			if (cam8_mtx != NULL) {
-				lck_mtx_lock(cam8_mtx);
-				cam8_fault = true;
-				wakeup(&cam8_ready_seq);
-				lck_mtx_unlock(cam8_mtx);
-			}
 			break;
 		}
 		if (now >= next_sec) {
@@ -3096,6 +3090,12 @@ cam8_thread(__unused void *param, __unused wait_result_t wr)
 			lck_mtx_lock(cam8_mtx);
 			if (cam8_want && cam8_gen == my_gen && !cam8_leaving) {
 				failed_runs++;
+				if (failed_runs < 3u) {
+					say("cam8: ios: stream stalled (%u/3): restarting sensor transparently\n", failed_runs);
+					lck_mtx_unlock(cam8_mtx);
+					hakios_wait_ms(100, false);
+					continue;
+				}
 				say("cam8: ios: stream ended unexpectedly (%u/6): reads fail until close\n", failed_runs);
 				cam8_fault = true;
 				wakeup(&cam8_ready_seq);

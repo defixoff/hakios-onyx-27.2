@@ -1038,6 +1038,7 @@ step_mailbox(void)
 static LCK_MTX_DECLARE(dsp_lock, &adsp_lock_group);     /* the DSP being started or stopped */
 static bool rails_asked;                /* our request for its rails stands (until it asks for its own, or is shut down) */
 static bool dsp_started;
+static volatile bool adsp_bringup_done;
 static bool stopped_by_its_word;
 static uint32_t our_item;
 static bool smp2p_agreed, smp2p_restart_acks, smp2p_restart_acked;
@@ -3896,6 +3897,7 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 		tell("adsp: THE AUDIO DSP DID NOT COME UP: step %u failed (%s); see the kernel's own log for the steps\n", step + 1,
 		    last_write);
 	}
+	adsp_bringup_done = true;
 	thread_terminate(current_thread());
 }
 

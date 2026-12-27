@@ -798,10 +798,10 @@ mpss_sm8735_thread(__unused void *arg, __unused wait_result_t w)
 	 */
 	if (last_step != 0) {
 		tell("mpss: waiting for Wi-Fi and ADSP before starting SM8735 modem\n");
-		for (unsigned s = 0; s < 55 && !dsp_started; s++) {
+		for (unsigned s = 0; s < 75 && !adsp_bringup_done; s++) {
 			sleep_ms(1000);
 		}
-		sleep_ms(5000);
+		sleep_ms(2000);
 	} else {
 		sleep_ms(20000);
 	}
