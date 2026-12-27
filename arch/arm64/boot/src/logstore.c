@@ -3,11 +3,10 @@
 /* Log persistence: raw write to a GPT partition (phone only)               */
 
 static efi_block_io *
-find_log_partition(void)
+find_log_partition_by_name(const char16 *want, unsigned want_len)
 {
 	static const efi_guid part_guid = EFI_PARTITION_INFO_GUID;
 	static const efi_guid blk_guid = EFI_BLOCK_IO_GUID;
-	static const char16 want[] = LOG_PARTITION;
 	efi_handle *handles;
 	uint64_t count;
 
@@ -22,7 +21,7 @@ find_log_partition(void)
 		if (EFI_ERROR(BS->handle_protocol(handles[i], &part_guid, (void **)&info)) || info->type != 2) {
 			continue;
 		}
-		for (unsigned k = 0; k < sizeof(want) / sizeof(want[0]); k++) {
+		for (unsigned k = 0; k < want_len; k++) {
 			if (info->name[k] != want[k]) {
 				match = 0;
 				break;
@@ -35,6 +34,20 @@ find_log_partition(void)
 	}
 	BS->free_pool(handles);
 	return NULL;
+}
+
+static efi_block_io *
+find_log_partition(void)
+{
+	static const char16 primary[] = LOG_PARTITION;
+	static const char16 fallback[] = u"rawdump";
+	efi_block_io *bio;
+
+	bio = find_log_partition_by_name(primary, sizeof(primary) / sizeof(primary[0]));
+	if (bio != NULL) {
+		return bio;
+	}
+	return find_log_partition_by_name(fallback, sizeof(fallback) / sizeof(fallback[0]));
 }
 
 /*
