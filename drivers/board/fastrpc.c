@@ -26,6 +26,7 @@
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/vm_param.h>
+#include <vm/memory_types.h>
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
 #include <stddef.h>
@@ -43,12 +44,17 @@
 
 extern kern_return_t thread_terminate(thread_t thread);
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
+extern void ml_io_unmap(vm_offset_t addr, vm_size_t sz);
 extern uint64_t kvtophys(vm_offset_t va);
 extern lck_mtx_t hakios_smmu_lock;
+extern void hakios_scm_serialize(bool enter);
 extern void loader_log_putc(char c);
 
 static LCK_GRP_DECLARE(frpc_lock_group, "hakios-fastrpc");
 static LCK_MTX_DECLARE(tell_lock, &frpc_lock_group);
+static LCK_MTX_DECLARE(frpc_fs_lock, &frpc_lock_group);
+static LCK_MTX_DECLARE(frpc_send_lock, &frpc_lock_group);
 
 static int tell(const char *format, ...) __printflike(1, 2);
 
@@ -86,7 +92,6 @@ struct block {
 };
 static struct block apps_smmu = { "apps smmu", 0x15000000, 0x2000, 0 };
 static struct block apps_smmu_second = { "apps smmu", 0, 0x1000, 0 };
-static struct block apps_smmu_context = { "apps smmu, the sensors' context", 0, 0x1000, 0 };
 
 static bool
 need(struct block *b)
@@ -151,53 +156,107 @@ put(struct block *b, uint32_t offset, uint32_t value)
 #define POOL_PAGES              1024            /* 4 MB: the calls' arguments, and what the DSP asks for */
 #define CALL_BYTES              (512 * 1024)    /* the first of it: one call's arguments at a time */
 
-static struct {
+#define HANDLE_REMOTECTL        0u
+#define HANDLE_PROCESS          1u
+#define HANDLE_LISTENER         3u
+#define AUDIO_PD                1u
+#define SENSORS_PD              2u
+#define MAX_ARGS                8u
+#define FRPC_DOMAINS            2u
+
+struct frpc_space {
 	bool found, on, has_match2;
 	uint32_t stream, mask, stream2, mask2;
 	uint64_t stream_bits;
 	uint32_t page, pages, match, match2, context;
 	uint32_t old_smr, old_s2cr, old_smr2, old_s2cr2, old_sctlr;
 	vm_offset_t tables;             /* the root, one of the second level, POOL_PAGES / 512 of the third */
-} space;
-static vm_offset_t pool;                /* POOL_PAGES of ours */
-static uint32_t pool_used = CALL_BYTES; /* what apps_mem has given the DSP, behind the calls' part */
+	struct block smmu_ctx;
+};
+
+struct frpc_dom {
+	const char *name;
+	uint32_t pd;                    /* SENSORS_PD (2) or AUDIO_PD (1) */
+	uint32_t process;               /* 1..255 (MAX_FRPC_TGID; modern DSPs reject >= 0x100 with AEE_EBADSID) */
+	struct frpc_space space;
+	vm_offset_t pool;               /* POOL_PAGES of ours */
+	uint32_t pool_used;             /* what apps_mem has given the DSP, behind the calls' part */
+	uint64_t rheap_pa;              /* contiguous physical remote heap assigned to ADSP via TrustZone */
+	uint64_t rheap_size;            /* total size (AUDIO_INIT_HEAP_SIZE + dynamic apps_mem reserve) */
+	uint64_t rheap_used;            /* bytes handed out from dynamic reserve via apps_mem(0x4 / 0x8) */
+	volatile bool wanted, runs;
+	volatile bool answered;
+	volatile uint64_t answer_context;
+	volatile int32_t answer;
+	uint64_t context;               /* the call outstanding */
+	uint32_t sequence;
+	uint32_t calls, answers, strays;
+	uint32_t opens, reads, writes, refusals, missing, prints;
+};
+
+static struct frpc_dom frpc_doms[FRPC_DOMAINS] = {
+	{
+		.name = "sensors",
+		.pd = SENSORS_PD,
+		.process = 1u,
+		.pool_used = CALL_BYTES,
+		.space = { .smmu_ctx = { "apps smmu, sensors context", 0, 0x1000, 0 } },
+	},
+	{
+		.name = "audio",
+		.pd = AUDIO_PD,
+		.process = 2u,
+		.pool_used = CALL_BYTES,
+		.space = { .smmu_ctx = { "apps smmu, audio context", 0, 0x1000, 0 } },
+	},
+};
 
 static void
-space_configure_board(void)
+space_configure_board(struct frpc_dom *d)
 {
 	const struct hakios_board *b = hakios_board();
+	struct frpc_space *sp = &d->space;
 	uint32_t shift = 32;
 
 	if (b != NULL && b->smmu.apps != 0) {
 		apps_smmu.phys = (uint32_t)b->smmu.apps;
 	}
 	if (hakios_board_has(HAKIOS_HAS_CAMERA_SM8735) || hakios_board_has(HAKIOS_HAS_GPU_A8XX)) {
-		/* SM8735 (onyx): qcom,fastrpc compute-cb@2 (pd-type=3, reg=4): 0x1004/0x80 + 0x1044/0x20 */
-		space.stream = 0x1004u;
-		space.mask = 0x80u;
-		space.stream2 = 0x1044u;
-		space.mask2 = 0x20u;
+		if (d->pd == AUDIO_PD) {
+			/* SM8735 (onyx): qcom,fastrpc compute-cb@3 (pd-type=2, reg=5): 0x1005/0x80 + 0x1045/0x20 */
+			sp->stream = 0x1005u;
+			sp->mask = 0x80u;
+			sp->stream2 = 0x1045u;
+			sp->mask2 = 0x20u;
+		} else {
+			/* SM8735 (onyx): qcom,fastrpc compute-cb@2 (pd-type=3, reg=4): 0x1004/0x80 + 0x1044/0x20 */
+			sp->stream = 0x1004u;
+			sp->mask = 0x80u;
+			sp->stream2 = 0x1044u;
+			sp->mask2 = 0x20u;
+		}
 	} else {
 		/* SM7325 (redwood): stream 0x1803, no companion stream */
-		space.stream = 0x1803u;
-		space.mask = 0u;
-		space.stream2 = 0u;
-		space.mask2 = 0u;
+		sp->stream = 0x1803u;
+		sp->mask = 0u;
+		sp->stream2 = 0u;
+		sp->mask2 = 0u;
 	}
 	PE_parse_boot_argn("frpc_iova_shift", &shift, sizeof(shift));
 	if (shift != 32 && shift != 56) {
 		shift = 32;
 	}
-	space.stream_bits = (uint64_t)(space.stream & 0xfu) << shift;
+	sp->stream_bits = (uint64_t)(sp->stream & 0xfu) << shift;
 }
 
 static bool
-space_find(void)
+space_find(struct frpc_dom *d)
 {
+	struct frpc_space *sp = &d->space;
 	bool used[256] = { false };
 	uint32_t scr0, idr0, idr1, matches, contexts;
 
-	space_configure_board();
+	space_configure_board(d);
 	scr0 = get(&apps_smmu, SMMU_SCR0);
 	idr0 = get(&apps_smmu, SMMU_IDR0);
 	idr1 = get(&apps_smmu, SMMU_IDR1);
@@ -205,168 +264,173 @@ space_find(void)
 	contexts = idr1 & 0xffu;
 
 	if (scr0 & (1u << 3)) {
-		tell("fastrpc: this SMMU numbers its streams with 16 bits, which nothing here is written for\n");
+		tell("fastrpc[%s]: this SMMU numbers its streams with 16 bits, which nothing here is written for\n", d->name);
 		return false;
 	}
-	space.page = (idr1 >> 31) ? 0x10000u : 0x1000u;
-	space.pages = 2u << ((idr1 >> 28) & 7u);
-	if (2u * space.pages * space.page != 0x100000u) {
-		tell("fastrpc: the SMMU's layout is not a megabyte: its contexts are not looked for\n");
+	sp->page = (idr1 >> 31) ? 0x10000u : 0x1000u;
+	sp->pages = 2u << ((idr1 >> 28) & 7u);
+	if (2u * sp->pages * sp->page != 0x100000u) {
+		tell("fastrpc[%s]: the SMMU's layout is not a megabyte: its contexts are not looked for\n", d->name);
 		return false;
 	}
-	space.match = ~0u;
-	space.match2 = ~0u;
-	space.has_match2 = false;
+	sp->match = ~0u;
+	sp->match2 = ~0u;
+	sp->has_match2 = false;
 	for (uint32_t n = 0; n < matches && SMMU_SMR(n) < 0xc00; n++) {
 		uint32_t smr = get(&apps_smmu, SMMU_SMR(n)), s2cr = get(&apps_smmu, SMMU_S2CR(n));
 		uint32_t stream = smr & 0x7fffu, mask = (smr >> 16) & 0x7fffu;
 
 		if (smr >> 31) {
 			used[s2cr & 0xffu] = true;
-			if (((stream ^ space.stream) & ~(mask | space.mask)) == 0) {
-				tell("fastrpc: match register %u covers stream %#x already (stream %#x mask %#x, s2cr %#x): left alone\n",
-				    n, space.stream, stream, mask, s2cr);
+			if (((stream ^ sp->stream) & ~(mask | sp->mask)) == 0) {
+				tell("fastrpc[%s]: match register %u covers stream %#x already (stream %#x mask %#x, s2cr %#x): left alone\n",
+				    d->name, n, sp->stream, stream, mask, s2cr);
 				return false;
 			}
-		} else if (space.match == ~0u) {
-			space.match = n;
-			space.old_smr = smr;
-			space.old_s2cr = s2cr;
-		} else if (space.stream2 != 0 && space.match2 == ~0u) {
-			space.match2 = n;
-			space.old_smr2 = smr;
-			space.old_s2cr2 = s2cr;
+		} else if (sp->match == ~0u) {
+			sp->match = n;
+			sp->old_smr = smr;
+			sp->old_s2cr = s2cr;
+		} else if (sp->stream2 != 0 && sp->match2 == ~0u) {
+			sp->match2 = n;
+			sp->old_smr2 = smr;
+			sp->old_s2cr2 = s2cr;
 		}
 	}
-	for (space.context = 0; space.context < contexts && used[space.context]; space.context++) {
+	for (sp->context = 0; sp->context < contexts && used[sp->context]; sp->context++) {
 	}
-	if (space.match == ~0u || (space.stream2 != 0 && space.match2 == ~0u) || space.context >= contexts) {
-		tell("fastrpc: the SMMU has no match register or no context left\n");
+	if (sp->match == ~0u || (sp->stream2 != 0 && sp->match2 == ~0u) || sp->context >= contexts) {
+		tell("fastrpc[%s]: the SMMU has no match register or no context left\n", d->name);
 		return false;
 	}
-	apps_smmu_second.phys = apps_smmu.phys + space.page;
-	apps_smmu_context.phys = apps_smmu.phys + (space.pages + space.context) * space.page;
-	space.old_sctlr = get(&apps_smmu_context, SMMU_CB_SCTLR);
-	if (space.old_sctlr & 1u) {
-		tell("fastrpc: context %u is switched on although no stream goes through it: left alone\n", space.context);
+	apps_smmu_second.phys = apps_smmu.phys + sp->page;
+	sp->smmu_ctx.phys = apps_smmu.phys + (sp->pages + sp->context) * sp->page;
+	sp->smmu_ctx.base = 0;
+	sp->old_sctlr = get(&sp->smmu_ctx, SMMU_CB_SCTLR);
+	if (sp->old_sctlr & 1u) {
+		tell("fastrpc[%s]: context %u is switched on although no stream goes through it: left alone\n", d->name, sp->context);
 		return false;
 	}
-	space.found = true;
+	sp->found = true;
 	return true;
 }
 
 static bool
-space_on(void)
+space_on(struct frpc_dom *d)
 {
+	struct frpc_space *sp = &d->space;
 	uint64_t *root, *second, table_root;
-	uint32_t thirds = POOL_PAGES / 512, smr = SMMU_SMR(space.match), s2cr = SMMU_S2CR(space.match);
-	uint32_t smr_val = (1u << 31) | (space.mask << 16) | space.stream;
+	uint32_t thirds = POOL_PAGES / 512, smr = SMMU_SMR(sp->match), s2cr = SMMU_S2CR(sp->match);
+	uint32_t smr_val = (1u << 31) | (sp->mask << 16) | sp->stream;
 
-	if (kmem_alloc(kernel_map, &space.tables, (2 + thirds) * 4096, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) !=
+	if (kmem_alloc(kernel_map, &sp->tables, (2 + thirds) * 4096, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) !=
 	    KERN_SUCCESS) {
-		space.tables = 0;
+		sp->tables = 0;
 		return false;
 	}
-	root = (uint64_t *)space.tables;
-	second = (uint64_t *)(space.tables + 4096);
+	root = (uint64_t *)sp->tables;
+	second = (uint64_t *)(sp->tables + 4096);
 	root[(FRPC_ADDRESSES >> 30) & 0x1ffu] = kvtophys((vm_offset_t)second) | 3ull;
 	for (uint32_t t = 0; t < thirds; t++) {
-		uint64_t *third = (uint64_t *)(space.tables + (2 + t) * 4096);
+		uint64_t *third = (uint64_t *)(sp->tables + (2 + t) * 4096);
 
 		second[((FRPC_ADDRESSES >> 21) & 0x1ffu) + t] = kvtophys((vm_offset_t)third) | 3ull;
 		for (unsigned page = 0; page < 512; page++) {
-			third[page] = kvtophys(pool + 4096 * (512 * t + page)) | PTE;
+			third[page] = kvtophys(d->pool + 4096 * (512 * t + page)) | PTE;
 		}
 	}
-	for (vm_offset_t line = space.tables; line < space.tables + (2 + thirds) * 4096; line += 64) {
+	for (vm_offset_t line = sp->tables; line < sp->tables + (2 + thirds) * 4096; line += 64) {
 		__asm__ volatile ("dc civac, %0" : : "r" (line));
 	}
 	__asm__ volatile ("dsb sy");
-	table_root = kvtophys(space.tables) | ((uint64_t)space.context << 48);
-	put(&apps_smmu_context, SMMU_CB_SCTLR, 0);
-	put(&apps_smmu_second, SMMU_CBA2R(space.context), SMMU_CBA2R_64_BIT);
-	put(&apps_smmu_second, SMMU_CBAR(space.context), SMMU_CBAR_STAGE_1);
-	put(&apps_smmu_context, SMMU_CB_TCR2, SMMU_TCR2);
-	put(&apps_smmu_context, SMMU_CB_TCR, SMMU_TCR_39_BITS);
-	put(&apps_smmu_context, SMMU_CB_TTBR0, (uint32_t)table_root);
-	put(&apps_smmu_context, SMMU_CB_TTBR0 + 4, (uint32_t)(table_root >> 32));
-	put(&apps_smmu_context, SMMU_CB_TTBR1, 0);
-	put(&apps_smmu_context, SMMU_CB_TTBR1 + 4, 0);
-	put(&apps_smmu_context, SMMU_CB_MAIR0, SMMU_MAIR0);
-	put(&apps_smmu_context, SMMU_CB_MAIR1, 0);
-	put(&apps_smmu_context, SMMU_CB_FSR, SMMU_FSR_ALL);
-	put(&apps_smmu_context, SMMU_CB_TLBIASID, space.context);
-	put(&apps_smmu_context, SMMU_CB_TLBSYNC, 1);
-	for (unsigned ms = 0; get(&apps_smmu_context, SMMU_CB_TLBSTATUS) & 1; ms++) {
+	table_root = kvtophys(sp->tables) | ((uint64_t)sp->context << 48);
+	put(&sp->smmu_ctx, SMMU_CB_SCTLR, 0);
+	put(&apps_smmu_second, SMMU_CBA2R(sp->context), SMMU_CBA2R_64_BIT);
+	put(&apps_smmu_second, SMMU_CBAR(sp->context), SMMU_CBAR_STAGE_1);
+	put(&sp->smmu_ctx, SMMU_CB_TCR2, SMMU_TCR2);
+	put(&sp->smmu_ctx, SMMU_CB_TCR, SMMU_TCR_39_BITS);
+	put(&sp->smmu_ctx, SMMU_CB_TTBR0, (uint32_t)table_root);
+	put(&sp->smmu_ctx, SMMU_CB_TTBR0 + 4, (uint32_t)(table_root >> 32));
+	put(&sp->smmu_ctx, SMMU_CB_TTBR1, 0);
+	put(&sp->smmu_ctx, SMMU_CB_TTBR1 + 4, 0);
+	put(&sp->smmu_ctx, SMMU_CB_MAIR0, SMMU_MAIR0);
+	put(&sp->smmu_ctx, SMMU_CB_MAIR1, 0);
+	put(&sp->smmu_ctx, SMMU_CB_FSR, SMMU_FSR_ALL);
+	put(&sp->smmu_ctx, SMMU_CB_TLBIASID, sp->context);
+	put(&sp->smmu_ctx, SMMU_CB_TLBSYNC, 1);
+	for (unsigned ms = 0; get(&sp->smmu_ctx, SMMU_CB_TLBSTATUS) & 1; ms++) {
 		if (ms == 100) {
-			tell("fastrpc: the SMMU does not finish forgetting old translations\n");
+			tell("fastrpc[%s]: the SMMU does not finish forgetting old translations\n", d->name);
 			return false;
 		}
 		sleep_ms(1);
 	}
-	put(&apps_smmu_context, SMMU_CB_SCTLR, SMMU_SCTLR_ON);
-	space.on = true;
-	put(&apps_smmu, s2cr, space.context);
+	put(&sp->smmu_ctx, SMMU_CB_SCTLR, SMMU_SCTLR_ON);
+	sp->on = true;
+	put(&apps_smmu, s2cr, sp->context);
 	put(&apps_smmu, smr, smr_val);
-	if (space.stream2 != 0 && space.match2 != ~0u) {
-		put(&apps_smmu, SMMU_S2CR(space.match2), space.context);
-		put(&apps_smmu, SMMU_SMR(space.match2), (1u << 31) | (space.mask2 << 16) | space.stream2);
-		space.has_match2 = true;
+	if (sp->stream2 != 0 && sp->match2 != ~0u) {
+		put(&apps_smmu, SMMU_S2CR(sp->match2), sp->context);
+		put(&apps_smmu, SMMU_SMR(sp->match2), (1u << 31) | (sp->mask2 << 16) | sp->stream2);
+		sp->has_match2 = true;
 	}
-	if (get(&apps_smmu, smr) != smr_val || (get(&apps_smmu, s2cr) & 0x300ffu) != space.context ||
-	    !(get(&apps_smmu_context, SMMU_CB_SCTLR) & 1u)) {
-		tell("fastrpc: THE SMMU DID NOT TAKE WHAT WAS WRITTEN: stream %#x is not going through context %u\n",
-		    space.stream, space.context);
+	if (get(&apps_smmu, smr) != smr_val || (get(&apps_smmu, s2cr) & 0x300ffu) != sp->context ||
+	    !(get(&sp->smmu_ctx, SMMU_CB_SCTLR) & 1u)) {
+		tell("fastrpc[%s]: THE SMMU DID NOT TAKE WHAT WAS WRITTEN: stream %#x is not going through context %u\n",
+		    d->name, sp->stream, sp->context);
 		return false;
 	}
-	tell("fastrpc: stream %#x/%#x%s goes through context %u (match %u): %u KB at %#llx (dsp %#llx)\n",
-	    space.stream, space.mask, space.has_match2 ? " + 0x1044/0x20" : "", space.context, space.match,
-	    POOL_PAGES * 4, FRPC_ADDRESSES, space.stream_bits | FRPC_ADDRESSES);
+	tell("fastrpc[%s]: stream %#x/%#x (companion %#x/%#x) goes through context %u (match %u): %u KB at %#llx (dsp %#llx)\n",
+	    d->name, sp->stream, sp->mask, sp->stream2, sp->mask2, sp->context, sp->match,
+	    POOL_PAGES * 4, FRPC_ADDRESSES, sp->stream_bits | FRPC_ADDRESSES);
 	return true;
 }
 
 static void
-space_faults(const char *when)
+space_faults(struct frpc_dom *d, const char *when)
 {
+	struct frpc_space *sp = &d->space;
 	uint32_t status, global;
 
-	if (!space.on) {
+	if (!sp->on) {
 		return;
 	}
-	status = get(&apps_smmu_context, SMMU_CB_FSR);
+	status = get(&sp->smmu_ctx, SMMU_CB_FSR);
 	global = get(&apps_smmu, SMMU_SGFSR);
 	if ((status & SMMU_FSR_ALL) != 0 || global != 0) {
-		tell("fastrpc: %s: THE SMMU REFUSED THE DSP: context %u fsr %#x, far %#x%08x, fsynr0 %#x; sgfsr %#x stream %#x\n",
-		    when, space.context, status, get(&apps_smmu_context, SMMU_CB_FAR + 4),
-		    get(&apps_smmu_context, SMMU_CB_FAR), get(&apps_smmu_context, SMMU_CB_FSYNR0),
+		tell("fastrpc[%s]: %s: THE SMMU REFUSED THE DSP: context %u fsr %#x, far %#x%08x, fsynr0 %#x; sgfsr %#x stream %#x\n",
+		    d->name, when, sp->context, status, get(&sp->smmu_ctx, SMMU_CB_FAR + 4),
+		    get(&sp->smmu_ctx, SMMU_CB_FAR), get(&sp->smmu_ctx, SMMU_CB_FSYNR0),
 		    global, get(&apps_smmu, SMMU_SGFSYNR1));
-		put(&apps_smmu_context, SMMU_CB_FSR, status);
+		put(&sp->smmu_ctx, SMMU_CB_FSR, status);
 	}
 }
 
 static void
-space_off(void)
+space_off(struct frpc_dom *d)
 {
-	if (!space.on) {
+	struct frpc_space *sp = &d->space;
+
+	if (!sp->on) {
 		return;
 	}
-	space_faults("at the end");
-	if (space.has_match2) {
-		put(&apps_smmu, SMMU_SMR(space.match2), space.old_smr2);
-		put(&apps_smmu, SMMU_S2CR(space.match2), space.old_s2cr2);
-		space.has_match2 = false;
+	space_faults(d, "at the end");
+	if (sp->has_match2) {
+		put(&apps_smmu, SMMU_SMR(sp->match2), sp->old_smr2);
+		put(&apps_smmu, SMMU_S2CR(sp->match2), sp->old_s2cr2);
+		sp->has_match2 = false;
 	}
-	put(&apps_smmu, SMMU_SMR(space.match), space.old_smr);
-	put(&apps_smmu, SMMU_S2CR(space.match), space.old_s2cr);
-	put(&apps_smmu_context, SMMU_CB_SCTLR, space.old_sctlr);
-	space.on = false;
+	put(&apps_smmu, SMMU_SMR(sp->match), sp->old_smr);
+	put(&apps_smmu, SMMU_S2CR(sp->match), sp->old_s2cr);
+	put(&sp->smmu_ctx, SMMU_CB_SCTLR, sp->old_sctlr);
+	sp->on = false;
 }
 
 /* Where an address of the pool is for the DSP. */
 static uint64_t
-dsp_address(vm_offset_t at)
+dsp_address(struct frpc_dom *d, vm_offset_t at)
 {
-	return space.stream_bits | (FRPC_ADDRESSES + (at - pool));
+	return d->space.stream_bits | (FRPC_ADDRESSES + (at - d->pool));
 }
 
 static void
@@ -378,6 +442,158 @@ flush(vm_offset_t from, size_t length)
 	__asm__ volatile ("dsb sy");
 }
 
+/* ---- ADSP remote heap via TrustZone (qcom_scm_assign_mem) ----------------------------------------------- */
+
+#define FRPC_SCM_MP_ASSIGN      (0x42000000ull | (0xcull << 8) | 0x16ull)   /* SCM_64 | SCM_SIP | MP_ASSIGN */
+#define FRPC_SCM_ASSIGN_ARGS    0x1117ull
+#define FRPC_SCM_INTERRUPTED    1u
+#define FRPC_VMID_HLOS          3u
+#define FRPC_VMID_LPASS         0x16u
+#define FRPC_VMID_ADSP_HEAP     0x25u
+#define FRPC_VM_PERM_RWX        7u
+#define AUDIO_HEAP_AT           0x4000000ull    /* 64 MB into lowdma (well past mpss rmtfs 32..36M & memshare 36..48M) */
+#define AUDIO_INIT_HEAP_SIZE    0x400000ull     /* 4 MB passed in FASTRPC_RMID_INIT_CREATE_STATIC */
+#define AUDIO_DYN_HEAP_SIZE     0x400000ull     /* 4 MB reserve for apps_mem(ADSP_MMAP_REMOTE_HEAP_ADDR / HEAP_ADDR) */
+#define AUDIO_HEAP_TOTAL        (AUDIO_INIT_HEAP_SIZE + AUDIO_DYN_HEAP_SIZE)
+
+static int32_t
+frpc_scm_call(uint64_t function, uint64_t arguments, uint64_t first, uint64_t second, uint64_t third, uint64_t fourth,
+    uint64_t *answer)
+{
+	int32_t r = -1;
+
+	hakios_scm_serialize(true);
+#if defined(__arm64__) || defined(__aarch64__)
+	{
+		uint64_t session = 0;
+
+		for (unsigned i = 0; i < 10000; i++) {
+			register uint64_t x0 __asm__("x0") = i == 0 ? function : FRPC_SCM_INTERRUPTED;
+			register uint64_t x1 __asm__("x1") = arguments;
+			register uint64_t x2 __asm__("x2") = first;
+			register uint64_t x3 __asm__("x3") = second;
+			register uint64_t x4 __asm__("x4") = third;
+			register uint64_t x5 __asm__("x5") = fourth;
+			register uint64_t x6 __asm__("x6") = session;
+			register uint64_t x7 __asm__("x7") = 0;
+
+			__asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3), "+r" (x4), "+r" (x5),
+			    "+r" (x6), "+r" (x7) : : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17",
+			    "memory");
+			session = x6;
+			if (x0 != FRPC_SCM_INTERRUPTED) {
+				*answer = x1;
+				r = (int32_t)x0;
+				break;
+			}
+		}
+	}
+#else
+	(void)function, (void)arguments, (void)first, (void)second, (void)third, (void)fourth, (void)answer;
+#endif
+	hakios_scm_serialize(false);
+	return r;
+}
+
+static bool
+frpc_scm_assign_adsp(uint64_t phys, uint64_t size)
+{
+	struct {
+		uint64_t address, size;
+		uint64_t pad0[6];
+		uint32_t sources[16];                   /* +64 */
+		struct {                                /* +128 */
+			uint32_t vmid, permission;
+			uint64_t context;
+			uint32_t context_size, unused;
+		} destinations[2];
+		uint8_t pad1[64];
+		uint64_t more[7];                       /* +240 */
+	} *page;
+	static const struct {
+		uint32_t src[2], nsrc;
+		uint32_t dst[2], ndst;
+		const char *desc;
+	} attempts[] = {
+		{ { FRPC_VMID_HLOS, 0 }, 1, { FRPC_VMID_LPASS, FRPC_VMID_ADSP_HEAP }, 2, "HLOS -> LPASS+ADSP_HEAP" },
+		{ { FRPC_VMID_LPASS, FRPC_VMID_ADSP_HEAP }, 2, { FRPC_VMID_LPASS, FRPC_VMID_ADSP_HEAP }, 2, "LPASS+ADSP_HEAP -> LPASS+ADSP_HEAP" },
+		{ { FRPC_VMID_HLOS, 0 }, 1, { FRPC_VMID_LPASS, 0 }, 1, "HLOS -> LPASS" },
+		{ { FRPC_VMID_LPASS, 0 }, 1, { FRPC_VMID_LPASS, 0 }, 1, "LPASS -> LPASS" },
+	};
+	vm_offset_t memory = 0;
+	uint64_t pa, answer = ~0ull;
+	int32_t result = -1;
+
+	_Static_assert(offsetof(__typeof__(*page), more) == 240, "SCM assign args at +240");
+	if (kmem_alloc(kernel_map, &memory, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		return false;
+	}
+	page = (void *)memory;
+	pa = kvtophys(memory);
+	for (unsigned a = 0; a < sizeof(attempts) / sizeof(attempts[0]); a++) {
+		bzero(page, PAGE_SIZE);
+		page->address = phys;
+		page->size = size;
+		for (unsigned i = 0; i < attempts[a].nsrc; i++) {
+			page->sources[i] = attempts[a].src[i];
+		}
+		for (unsigned i = 0; i < attempts[a].ndst; i++) {
+			page->destinations[i].vmid = attempts[a].dst[i];
+			page->destinations[i].permission = FRPC_VM_PERM_RWX;
+		}
+		page->more[0] = attempts[a].nsrc * 4u;
+		page->more[1] = pa + 128u;
+		page->more[2] = attempts[a].ndst * sizeof(page->destinations[0]);
+		flush(memory, PAGE_SIZE);
+		answer = ~0ull;
+		result = frpc_scm_call(FRPC_SCM_MP_ASSIGN, FRPC_SCM_ASSIGN_ARGS, pa, 16u, pa + 64u, pa + 240u, &answer);
+		if (result == 0 && answer == 0) {
+			tell("fastrpc[audio]: TrustZone assigned %llu KB at phys %#llx (%s)\n",
+			    size / 1024u, phys, attempts[a].desc);
+			kmem_free(kernel_map, memory, PAGE_SIZE);
+			return true;
+		}
+		tell("fastrpc[audio]: TrustZone assign %s (%#llx +%#llx) failed: %d / %#llx\n",
+		    attempts[a].desc, phys, size, result, answer);
+	}
+	kmem_free(kernel_map, memory, PAGE_SIZE);
+	return false;
+}
+
+static bool
+frpc_audio_heap_setup(struct frpc_dom *d)
+{
+	uint64_t low = 0, phys;
+	uint32_t low_mb = 0;
+	volatile uint64_t *win;
+
+	if (d->rheap_pa != 0) {
+		return true;
+	}
+	if (!PE_parse_boot_argn("lowdma", &low, sizeof(low)) || low == 0 ||
+	    !PE_parse_boot_argn("lowdma_mb", &low_mb, sizeof(low_mb)) ||
+	    (uint64_t)low_mb * 0x100000ull < AUDIO_HEAP_AT + AUDIO_HEAP_TOTAL) {
+		tell("fastrpc[audio]: no lowdma room for ADSP remote heap (low=%#llx mb=%u)\n", low, low_mb);
+		return false;
+	}
+	phys = ((low + 0xfffffull) & ~0xfffffull) + AUDIO_HEAP_AT;
+	win = (volatile uint64_t *)ml_io_map_unmappable((vm_offset_t)phys, (vm_size_t)AUDIO_HEAP_TOTAL, VM_WIMG_WCOMB);
+	if (win != NULL) {
+		for (uint64_t i = 0; i < AUDIO_HEAP_TOTAL / 8u; i++) {
+			win[i] = 0;
+		}
+		__asm__ volatile ("dsb sy");
+		ml_io_unmap((vm_offset_t)win, (vm_size_t)AUDIO_HEAP_TOTAL);
+	}
+	if (!frpc_scm_assign_adsp(phys, AUDIO_HEAP_TOTAL)) {
+		return false;
+	}
+	d->rheap_pa = phys;
+	d->rheap_size = AUDIO_HEAP_TOTAL;
+	d->rheap_used = 0;
+	return true;
+}
+
 /* ---- calls into the DSP --------------------------------------------------------------------------------- */
 
 #define SCALARS(method, in, out)        ((uint32_t)(method) << 24 | (uint32_t)(in) << 16 | (uint32_t)(out) << 8)
@@ -385,13 +601,6 @@ flush(vm_offset_t from, size_t length)
 #define SCALARS_IN(sc)                  ((sc) >> 16 & 0xffu)
 #define SCALARS_OUT(sc)                 ((sc) >> 8 & 0xffu)
 #define SCALARS_HANDLES(sc)             ((sc) & 0xffu)
-
-#define HANDLE_REMOTECTL        0u
-#define HANDLE_PROCESS          1u
-#define HANDLE_LISTENER         3u
-#define SENSORS_PD              2u
-#define OUR_PROCESS             1u              /* 1..255 (MAX_FRPC_TGID; modern DSPs reject >= 0x100 with AEE_EBADSID) */
-#define MAX_ARGS                8u
 
 #define AEE_EFAILED             1u
 #define AEE_ENOMEMORY           2u
@@ -412,16 +621,6 @@ struct frpc_arg {
 	uint32_t length;
 };
 
-static struct {
-	volatile bool wanted, runs;
-	volatile bool answered;
-	volatile uint64_t answer_context;
-	volatile int32_t answer;
-	uint64_t context;               /* the call outstanding */
-	uint32_t sequence;
-	uint32_t calls, answers, strays;
-} frpc;
-
 /* An answer from the DSP {context, value[, flags]}. From the DSP link's thread. */
 void
 hakios_fastrpc_input(const uint8_t *data, uint32_t length)
@@ -429,6 +628,7 @@ hakios_fastrpc_input(const uint8_t *data, uint32_t length)
 	uint64_t context = 0;
 	int32_t value = 0;
 	uint32_t flags = 0;
+	struct frpc_dom *d = NULL;
 
 	if (length < 12) {
 		return;
@@ -442,25 +642,34 @@ hakios_fastrpc_input(const uint8_t *data, uint32_t length)
 		/* early response / early signal / status: not the final answer */
 		return;
 	}
-	if ((context == frpc.context || (context & 0xff00ull) == (frpc.context & 0xff00ull)) && !frpc.answered) {
-		frpc.answer = value;
-		frpc.answer_context = context;
-		frpc.answers++;
+	for (unsigned i = 0; i < FRPC_DOMAINS; i++) {
+		if (frpc_doms[i].pd == (context & 0xffu)) {
+			d = &frpc_doms[i];
+			break;
+		}
+	}
+	if (d == NULL) {
+		return;
+	}
+	if ((context == d->context || (context & 0xff00ull) == (d->context & 0xff00ull)) && !d->answered) {
+		d->answer = value;
+		d->answer_context = context;
+		d->answers++;
 		__asm__ volatile ("dmb ish");
-		frpc.answered = true;
-	} else if (frpc.strays++ < 8) {
-		tell("fastrpc: an answer for context %#llx (value %d, flags %#x) while %#llx is outstanding\n",
-		    context, value, flags, frpc.context);
+		d->answered = true;
+	} else if (d->strays++ < 8) {
+		tell("fastrpc[%s]: an answer for context %#llx (value %d, flags %#x) while %#llx is outstanding\n",
+		    d->name, context, value, flags, d->context);
 	}
 }
 
 static int
-frpc_call(uint32_t handle, uint32_t scalars, struct frpc_arg *args, bool kernel, int32_t *value)
+frpc_call(struct frpc_dom *d, uint32_t handle, uint32_t scalars, struct frpc_arg *args, bool kernel, int32_t *value)
 {
 	uint32_t n = SCALARS_IN(scalars) + SCALARS_OUT(scalars);
 	size_t meta = (16 + 8 + 16) * (size_t)n + 8 * 16 + 4 * 64 + 4 + 60;
 	size_t at = (meta + 127) & ~(size_t)127;
-	uint8_t *base = (uint8_t *)pool;
+	uint8_t *base = (uint8_t *)d->pool;
 	struct frpc_message message;
 	int error;
 
@@ -482,7 +691,7 @@ frpc_call(uint32_t handle, uint32_t scalars, struct frpc_arg *args, bool kernel,
 		if (at + args[i].length > CALL_BYTES) {
 			return EMSGSIZE;
 		}
-		address = dsp_address((vm_offset_t)(base + at));
+		address = dsp_address(d, (vm_offset_t)(base + at));
 		remote[0] = FRPC_ADDRESSES + at;
 		remote[1] = args[i].length;
 		list[0] = 1;
@@ -495,31 +704,33 @@ frpc_call(uint32_t handle, uint32_t scalars, struct frpc_arg *args, bool kernel,
 		}
 		at += args[i].length;
 	}
-	flush(pool, at);
-	frpc.sequence = frpc.sequence >= 255 ? 1 : frpc.sequence + 1;
-	frpc.context = ((uint64_t)frpc.sequence << 8) | SENSORS_PD;
-	frpc.answered = false;
+	flush(d->pool, at);
+	d->sequence = d->sequence >= 255 ? 1 : d->sequence + 1;
+	d->context = ((uint64_t)d->sequence << 8) | d->pd;
+	d->answered = false;
 	message = (struct frpc_message){
-		.process = kernel ? 0 : (int32_t)OUR_PROCESS,
-		.thread = (int32_t)OUR_PROCESS,
-		.context = frpc.context,
+		.process = kernel ? 0 : (int32_t)d->process,
+		.thread = (int32_t)d->process,
+		.context = d->context,
 		.handle = handle,
 		.scalars = scalars,
-		.address = dsp_address(pool),
+		.address = dsp_address(d, d->pool),
 		.size = (at + 4095) & ~(size_t)4095,
 	};
-	frpc.calls++;
+	d->calls++;
+	lck_mtx_lock(&frpc_send_lock);
 	error = hakios_adsp_fastrpc_send(&message, sizeof(message));
+	lck_mtx_unlock(&frpc_send_lock);
 	if (error != 0) {
 		return error;
 	}
-	while (!frpc.answered) {
-		if (!frpc.wanted || !hakios_adsp_fastrpc_open()) {
+	while (!d->answered) {
+		if (!d->wanted || !hakios_adsp_fastrpc_open()) {
 			return ECANCELED;
 		}
 		sleep_ms(1);
 	}
-	flush(pool, at);
+	flush(d->pool, at);
 	for (uint32_t i = SCALARS_IN(scalars); i < n; i++) {
 		uint64_t *remote = (uint64_t *)(base + 16 * i);
 
@@ -532,7 +743,7 @@ frpc_call(uint32_t handle, uint32_t scalars, struct frpc_arg *args, bool kernel,
 			}
 		}
 	}
-	*value = frpc.answer;
+	*value = d->answer;
 	return 0;
 }
 
@@ -568,10 +779,10 @@ static struct {
 	bool used;
 } frpc_dirs[FRPC_DIRS];
 
-static uint32_t opens, reads, writes, refusals, missing, prints;
+static bool frpc_pack_loaded;
 
 static bool
-pack_load(void)
+pack_load(struct frpc_dom *d)
 {
 	vfs_context_t context = vfs_context_kernel();
 	vnode_t vnode = NULLVP;
@@ -580,9 +791,17 @@ pack_load(void)
 	char *line, *end;
 	const uint8_t *blob;
 
-	for (unsigned waited = 0; frpc.wanted && vnode_lookup("/hakios/share/sensors.pack", 0, &vnode, context) != 0; waited++) {
+	lck_mtx_lock(&frpc_fs_lock);
+	if (frpc_pack_loaded) {
+		bool ok = frpc_file_count != 0;
+		lck_mtx_unlock(&frpc_fs_lock);
+		return ok;
+	}
+	lck_mtx_unlock(&frpc_fs_lock);
+
+	for (unsigned waited = 0; d->wanted && vnode_lookup("/hakios/share/sensors.pack", 0, &vnode, context) != 0; waited++) {
 		if (waited >= 60) {
-			tell("fastrpc: no /hakios/share/sensors.pack after 60 s\n");
+			tell("fastrpc[%s]: no /hakios/share/sensors.pack after 60 s\n", d->name);
 			return false;
 		}
 		sleep_ms(1000);
@@ -590,16 +809,25 @@ pack_load(void)
 	if (vnode == NULLVP) {
 		return false;
 	}
+	lck_mtx_lock(&frpc_fs_lock);
+	if (frpc_pack_loaded) {
+		bool ok = frpc_file_count != 0;
+		lck_mtx_unlock(&frpc_fs_lock);
+		vnode_put(vnode);
+		return ok;
+	}
 	VATTR_INIT(&attributes);
 	VATTR_WANTED(&attributes, va_data_size);
 	if (vnode_getattr(vnode, &attributes, context) != 0 || attributes.va_data_size < 32 || attributes.va_data_size > (16u << 20)) {
+		lck_mtx_unlock(&frpc_fs_lock);
 		vnode_put(vnode);
-		tell("fastrpc: /hakios/share/sensors.pack has invalid size\n");
+		tell("fastrpc[%s]: /hakios/share/sensors.pack has invalid size\n", d->name);
 		return false;
 	}
 	frpc_pack_size = attributes.va_data_size;
 	frpc_pack = kalloc_data(frpc_pack_size + 1, Z_WAITOK | Z_ZERO);
 	if (frpc_pack == NULL) {
+		lck_mtx_unlock(&frpc_fs_lock);
 		vnode_put(vnode);
 		return false;
 	}
@@ -607,12 +835,14 @@ pack_load(void)
 	    &left, vfs_context_proc(context));
 	vnode_put(vnode);
 	if (error != 0 || left != 0 || strncmp((const char *)frpc_pack, "HAKIOS-SENSORS-PACK 1\n", 22) != 0) {
-		tell("fastrpc: sensors.pack read failed (%d, %d left) or bad header\n", error, left);
+		lck_mtx_unlock(&frpc_fs_lock);
+		tell("fastrpc[%s]: sensors.pack read failed (%d, %d left) or bad header\n", d->name, error, left);
 		return false;
 	}
 	end = strnstr((char *)frpc_pack, "\n.\n", (size_t)frpc_pack_size);
 	if (end == NULL) {
-		tell("fastrpc: sensors.pack index has no end\n");
+		lck_mtx_unlock(&frpc_fs_lock);
+		tell("fastrpc[%s]: sensors.pack index has no end\n", d->name);
 		return false;
 	}
 	blob = (const uint8_t *)end + 3;
@@ -644,7 +874,9 @@ pack_load(void)
 		}
 		line = nl + 1;
 	}
-	tell("fastrpc: sensors.pack loaded: %u directories and files, %llu bytes\n", frpc_file_count, frpc_pack_size);
+	frpc_pack_loaded = true;
+	lck_mtx_unlock(&frpc_fs_lock);
+	tell("fastrpc[%s]: sensors.pack loaded: %u directories and files, %llu bytes\n", d->name, frpc_file_count, frpc_pack_size);
 	return frpc_file_count != 0;
 }
 
@@ -787,26 +1019,37 @@ handle_file(uint32_t h)
 }
 
 static uint32_t
-do_fopen(const char *name, const char *mode, uint32_t *h)
+do_fopen(struct frpc_dom *d, const char *name, const char *mode, uint32_t *h)
 {
-	char path[256];
+	char path[256], alt[256];
 	struct frpc_file *f;
 	bool write = mode != NULL && (mode[0] == 'w' || mode[0] == 'a' || strchr(mode, '+') != NULL);
 	unsigned i;
 
-	if (name == NULL || mode == NULL || !norm_path(name, path, sizeof(path))) {
+	if (name == NULL || mode == NULL) {
 		return AEE_EBADPARM;
 	}
+	if (name[0] != '/') {
+		snprintf(alt, sizeof(alt), "/vendor/dsp/adsp/%s", name);
+		if (!norm_path(alt, path, sizeof(path))) {
+			return AEE_EBADPARM;
+		}
+	} else if (!norm_path(name, path, sizeof(path))) {
+		return AEE_EBADPARM;
+	}
+	lck_mtx_lock(&frpc_fs_lock);
 	f = pack_find(path);
 	if (write && !path_writable(path)) {
-		if (refusals++ < 24) {
-			tell("fastrpc: fopen %s \"%s\": refused (writes only under /persist)\n", name, mode);
+		lck_mtx_unlock(&frpc_fs_lock);
+		if (d->refusals++ < 24) {
+			tell("fastrpc[%s]: fopen %s \"%s\": refused (writes only under /persist)\n", d->name, name, mode);
 		}
 		return 13; /* EACCES */
 	}
 	if (!write && (f == NULL || f->dir)) {
-		if (missing++ < 32) {
-			tell("fastrpc: fopen %s: not in pack\n", name);
+		lck_mtx_unlock(&frpc_fs_lock);
+		if (d->pd == AUDIO_PD || d->missing++ < 32) {
+			tell("fastrpc[%s]: fopen %s: not in pack\n", d->name, name);
 		}
 		return 2; /* ENOENT */
 	}
@@ -815,10 +1058,12 @@ do_fopen(const char *name, const char *mode, uint32_t *h)
 
 		f = pack_make(path, false);
 		if (f == NULL) {
+			lck_mtx_unlock(&frpc_fs_lock);
 			return AEE_ENOMEMORY;
 		}
 		if (old != NULL && mode[0] != 'w' && old->size) {
 			if (!pack_grow(f, old->size)) {
+				lck_mtx_unlock(&frpc_fs_lock);
 				return AEE_ENOMEMORY;
 			}
 			memcpy(__DECONST(uint8_t *, f->data), old->data, old->size);
@@ -828,6 +1073,7 @@ do_fopen(const char *name, const char *mode, uint32_t *h)
 	for (i = 0; i < FRPC_OPEN && frpc_open[i].used; i++) {
 	}
 	if (i == FRPC_OPEN) {
+		lck_mtx_unlock(&frpc_fs_lock);
 		return AEE_EOUTOFHANDLES;
 	}
 	frpc_open[i].used = true;
@@ -835,7 +1081,12 @@ do_fopen(const char *name, const char *mode, uint32_t *h)
 	frpc_open[i].pos = mode[0] == 'a' ? f->size : 0;
 	frpc_open[i].eof = false;
 	*h = FRPC_HANDLE + i;
-	opens++;
+	d->opens++;
+	uint32_t fsz = f->size;
+	lck_mtx_unlock(&frpc_fs_lock);
+	if (d->pd == AUDIO_PD) {
+		tell("fastrpc[audio]: fopen %s \"%s\" -> handle %#x (%u bytes)\n", name, mode, *h, fsz);
+	}
 	return 0;
 }
 
@@ -854,31 +1105,35 @@ entry_rank(const char *n)
 }
 
 static uint32_t
-do_opendir(const char *name, uint64_t *h)
+do_opendir(struct frpc_dom *d, const char *name, uint64_t *h)
 {
 	char path[256];
 	size_t pl;
-	unsigned d, n = 0;
+	unsigned idx, n = 0;
 	const char **names;
 	struct frpc_file *self;
 
 	if (name == NULL || !norm_path(name, path, sizeof(path))) {
 		return AEE_EBADPARM;
 	}
+	lck_mtx_lock(&frpc_fs_lock);
 	self = pack_find(path);
 	if (strcmp(path, "/") != 0 && (self == NULL || !self->dir)) {
-		if (missing++ < 32) {
-			tell("fastrpc: opendir %s: not in pack\n", name);
+		lck_mtx_unlock(&frpc_fs_lock);
+		if (d->missing++ < 32) {
+			tell("fastrpc[%s]: opendir %s: not in pack\n", d->name, name);
 		}
 		return 2;
 	}
-	for (d = 0; d < FRPC_DIRS && frpc_dirs[d].used; d++) {
+	for (idx = 0; idx < FRPC_DIRS && frpc_dirs[idx].used; idx++) {
 	}
-	if (d == FRPC_DIRS) {
+	if (idx == FRPC_DIRS) {
+		lck_mtx_unlock(&frpc_fs_lock);
 		return AEE_EOUTOFHANDLES;
 	}
 	names = kalloc_data(sizeof(*names) * FRPC_FILES, Z_WAITOK | Z_ZERO);
 	if (names == NULL) {
+		lck_mtx_unlock(&frpc_fs_lock);
 		return AEE_ENOMEMORY;
 	}
 	pl = strcmp(path, "/") == 0 ? 0 : strlen(path);
@@ -901,39 +1156,54 @@ do_opendir(const char *name, uint64_t *h)
 		}
 		names[k] = rest;
 	}
-	frpc_dirs[d].used = true;
-	frpc_dirs[d].names = names;
-	frpc_dirs[d].n = n;
-	frpc_dirs[d].at = 0;
-	*h = FRPC_HANDLE + d;
-	tell("fastrpc: opendir %s: %u entries\n", name, n);
+	frpc_dirs[idx].used = true;
+	frpc_dirs[idx].names = names;
+	frpc_dirs[idx].n = n;
+	frpc_dirs[idx].at = 0;
+	*h = FRPC_HANDLE + idx;
+	lck_mtx_unlock(&frpc_fs_lock);
+	tell("fastrpc[%s]: opendir %s: %u entries\n", d->name, name, n);
 	return 0;
 }
 
 static uint32_t
-do_stat(const char *name, uint8_t *out)
+do_stat(struct frpc_dom *d, const char *name, uint8_t *out)
 {
-	char path[256];
+	char path[256], alt[256];
 	struct frpc_file *f;
 	uint64_t ino = 1469598103934665603ull, size;
 	uint32_t mode, nlink = 1;
 	int64_t when = 1230768000;
 
-	if (name == NULL || !norm_path(name, path, sizeof(path))) {
+	if (name == NULL) {
 		return AEE_EBADPARM;
 	}
+	if (name[0] != '/') {
+		snprintf(alt, sizeof(alt), "/vendor/dsp/adsp/%s", name);
+		if (!norm_path(alt, path, sizeof(path))) {
+			return AEE_EBADPARM;
+		}
+	} else if (!norm_path(name, path, sizeof(path))) {
+		return AEE_EBADPARM;
+	}
+	lck_mtx_lock(&frpc_fs_lock);
 	f = strcmp(path, "/") == 0 ? NULL : pack_find(path);
 	if (f == NULL && strcmp(path, "/") != 0) {
-		if (missing++ < 32) {
-			tell("fastrpc: stat %s: not in pack\n", name);
+		lck_mtx_unlock(&frpc_fs_lock);
+		if (d->pd == AUDIO_PD || d->missing++ < 32) {
+			tell("fastrpc[%s]: stat %s: not in pack\n", d->name, name);
 		}
 		return 2;
+	}
+	mode = (f == NULL || f->dir) ? 040755u : 0100644u;
+	size = (f == NULL || f->dir) ? 4096ull : f->size;
+	lck_mtx_unlock(&frpc_fs_lock);
+	if (d->pd == AUDIO_PD) {
+		tell("fastrpc[audio]: stat %s -> %llu bytes\n", name, size);
 	}
 	for (const char *c = path; *c; c++) {
 		ino = (ino ^ (uint8_t)*c) * 1099511628211ull;
 	}
-	mode = (f == NULL || f->dir) ? 040755u : 0100644u;
-	size = (f == NULL || f->dir) ? 4096ull : f->size;
 	bzero(out, 96);
 	memcpy(out + 16, &ino, 8);
 	memcpy(out + 24, &mode, 4);
@@ -977,7 +1247,7 @@ string_arg(const struct buffers *in, uint32_t n, char *to, size_t room)
 }
 
 static uint32_t
-remotectl(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_t *out_length)
+remotectl(struct frpc_dom *d, uint32_t method, const struct buffers *in, uint8_t **out, const uint32_t *out_length)
 {
 	char name[64];
 	uint32_t handle = 0;
@@ -1003,12 +1273,12 @@ remotectl(uint32_t method, const struct buffers *in, uint8_t **out, const uint32
 	}
 	memcpy(out[0], &handle, 4);
 	memcpy(out[0] + 4, &error, 4);
-	tell("fastrpc: the DSP opens our \"%s\": %s\n", name, error == 0 ? "given" : "WE HAVE NO SUCH INTERFACE");
+	tell("fastrpc[%s]: the DSP opens our \"%s\": %s\n", d->name, name, error == 0 ? "given" : "WE HAVE NO SUCH INTERFACE");
 	return error == 0 ? 0 : (uint32_t)error;
 }
 
 static uint32_t
-apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_t *out_length)
+apps_std(struct frpc_dom *d, uint32_t method, const struct buffers *in, uint8_t **out, const uint32_t *out_length)
 {
 	char theirs[256], to_path[256], mode[16];
 	uint32_t w0 = word(in, 0), w1 = word(in, 4), w2 = word(in, 8);
@@ -1024,7 +1294,7 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 		if (!string_arg(in, 1, theirs, sizeof(theirs)) || !string_arg(in, 2, mode, sizeof(mode)) || out_length[0] < 4) {
 			return AEE_EBADPARM;
 		}
-		e = do_fopen(theirs, mode, &h);
+		e = do_fopen(d, theirs, mode, &h);
 		memcpy(out[0], &h, 4);
 		return e;
 	}
@@ -1034,48 +1304,64 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 		if (!string_arg(in, 1, theirs, sizeof(theirs)) || !string_arg(in, 2, mode, sizeof(mode)) || out_length[0] < 4) {
 			return AEE_EBADPARM;
 		}
+		lck_mtx_lock(&frpc_fs_lock);
 		if (handle_file(w0) != NULL) {
 			frpc_open[w0 - FRPC_HANDLE].used = false;
 		}
-		e = do_fopen(theirs, mode, &h);
+		lck_mtx_unlock(&frpc_fs_lock);
+		e = do_fopen(d, theirs, mode, &h);
 		memcpy(out[0], &h, 4);
 		return e;
 	}
 	case 2:         /* fflush */
 	case 23:        /* fsync */
-		return handle_file(w0) ? 0 : AEE_EBADPARM;
+		lck_mtx_lock(&frpc_fs_lock);
+		uint32_t rc_fl = handle_file(w0) ? 0 : AEE_EBADPARM;
+		lck_mtx_unlock(&frpc_fs_lock);
+		return rc_fl;
 	case 3:         /* fclose */
+		lck_mtx_lock(&frpc_fs_lock);
 		if (handle_file(w0) == NULL) {
+			lck_mtx_unlock(&frpc_fs_lock);
 			return AEE_EBADPARM;
 		}
 		frpc_open[w0 - FRPC_HANDLE].used = false;
+		lck_mtx_unlock(&frpc_fs_lock);
 		return 0;
 	case 4: {       /* fread(FILE, size) -> {read, eof}, bytes */
-		struct frpc_file *f = handle_file(w0);
+		struct frpc_file *f;
 		uint32_t pos, got, r[2];
 
+		lck_mtx_lock(&frpc_fs_lock);
+		f = handle_file(w0);
 		if (f == NULL || out_length[0] < 8 || out_length[1] < w1) {
+			lck_mtx_unlock(&frpc_fs_lock);
 			return AEE_EBADPARM;
 		}
 		pos = frpc_open[w0 - FRPC_HANDLE].pos;
 		got = pos < f->size ? MIN(w1, f->size - pos) : 0;
 		memcpy(out[1], f->data + pos, got);
 		frpc_open[w0 - FRPC_HANDLE].pos = pos + got;
+		d->reads++;
+		lck_mtx_unlock(&frpc_fs_lock);
 		r[0] = got;
 		r[1] = got < w1;
 		memcpy(out[0], r, 8);
-		reads++;
 		return 0;
 	}
 	case 5: {       /* fwrite(FILE, buf) -> {written, eof} */
-		struct frpc_file *f = handle_file(w0);
+		struct frpc_file *f;
 		uint32_t pos, len = in->n > 1 ? in->b[1].length : 0, r[2] = { 0, 0 };
 
+		lck_mtx_lock(&frpc_fs_lock);
+		f = handle_file(w0);
 		if (f == NULL || !f->ours || out_length[0] < 8) {
+			lck_mtx_unlock(&frpc_fs_lock);
 			return AEE_EBADPARM;
 		}
 		pos = frpc_open[w0 - FRPC_HANDLE].pos;
 		if (!pack_grow(f, pos + len)) {
+			lck_mtx_unlock(&frpc_fs_lock);
 			return AEE_ENOMEMORY;
 		}
 		if (len > 0) {
@@ -1083,69 +1369,104 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 		}
 		f->size = MAX(f->size, pos + len);
 		frpc_open[w0 - FRPC_HANDLE].pos = pos + len;
+		d->writes++;
+		lck_mtx_unlock(&frpc_fs_lock);
 		r[0] = len;
 		memcpy(out[0], r, 8);
-		writes++;
 		return 0;
 	}
 	case 8: {       /* ftell(FILE) -> pos */
+		lck_mtx_lock(&frpc_fs_lock);
 		if (handle_file(w0) == NULL || out_length[0] < 4) {
+			lck_mtx_unlock(&frpc_fs_lock);
 			return AEE_EBADPARM;
 		}
 		memcpy(out[0], &frpc_open[w0 - FRPC_HANDLE].pos, 4);
+		lck_mtx_unlock(&frpc_fs_lock);
 		return 0;
 	}
 	case 9: {       /* fseek(FILE, offset, whence) */
-		struct frpc_file *f = handle_file(w0);
+		struct frpc_file *f;
 		int64_t to = (int32_t)w1;
 
+		lck_mtx_lock(&frpc_fs_lock);
+		f = handle_file(w0);
 		if (f == NULL || w2 > 2) {
+			lck_mtx_unlock(&frpc_fs_lock);
 			return AEE_EBADPARM;
 		}
 		to += w2 == 1 ? frpc_open[w0 - FRPC_HANDLE].pos : w2 == 2 ? f->size : 0;
 		if (to < 0) {
+			lck_mtx_unlock(&frpc_fs_lock);
 			return 22;
 		}
 		frpc_open[w0 - FRPC_HANDLE].pos = (uint32_t)to;
 		frpc_open[w0 - FRPC_HANDLE].eof = false;
+		lck_mtx_unlock(&frpc_fs_lock);
 		return 0;
 	}
 	case 10: {      /* flen(FILE) -> u64 */
-		struct frpc_file *f = handle_file(w0);
+		struct frpc_file *f;
 		uint64_t size;
 
+		lck_mtx_lock(&frpc_fs_lock);
+		f = handle_file(w0);
 		if (f == NULL || out_length[0] < 8) {
+			lck_mtx_unlock(&frpc_fs_lock);
 			return AEE_EBADPARM;
 		}
 		size = f->size;
+		lck_mtx_unlock(&frpc_fs_lock);
 		memcpy(out[0], &size, 8);
 		return 0;
 	}
 	case 11:        /* rewind */
+		lck_mtx_lock(&frpc_fs_lock);
 		if (handle_file(w0) == NULL) {
+			lck_mtx_unlock(&frpc_fs_lock);
 			return AEE_EBADPARM;
 		}
 		frpc_open[w0 - FRPC_HANDLE].pos = 0;
+		lck_mtx_unlock(&frpc_fs_lock);
 		return 0;
 	case 12: {      /* feof(FILE) -> u32 */
-		struct frpc_file *f = handle_file(w0);
+		struct frpc_file *f;
 		uint32_t eof;
 
+		lck_mtx_lock(&frpc_fs_lock);
+		f = handle_file(w0);
 		if (f == NULL || out_length[0] < 4) {
+			lck_mtx_unlock(&frpc_fs_lock);
 			return AEE_EBADPARM;
 		}
 		eof = frpc_open[w0 - FRPC_HANDLE].pos >= f->size;
+		lck_mtx_unlock(&frpc_fs_lock);
 		memcpy(out[0], &eof, 4);
 		return 0;
 	}
 	case 15: {      /* print_string(text) */
-		if (string_arg(in, 1, theirs, sizeof(theirs)) && prints++ < 40) {
-			tell("fastrpc: DSP: %.180s\n", theirs);
+		if (string_arg(in, 1, theirs, sizeof(theirs)) && d->prints++ < 40) {
+			tell("fastrpc[%s]: DSP: %.180s\n", d->name, theirs);
 		}
 		return 0;
 	}
-	case 16:        /* getenv */
+	case 16: {      /* getenv(name) -> {len}, val */
+		if (string_arg(in, 1, theirs, sizeof(theirs)) &&
+		    (strcmp(theirs, "ADSP_LIBRARY_PATH") == 0 || strcmp(theirs, "DSP_LIBRARY_PATH") == 0) &&
+		    out_length[0] >= 4) {
+			static const char libpath[] = "/vendor/dsp/adsp";
+			uint32_t need = (uint32_t)sizeof(libpath);
+			memcpy(out[0], &need, 4);
+			if (out_length[1] >= need) {
+				memcpy(out[1], libpath, need);
+			}
+			if (d->pd == AUDIO_PD) {
+				tell("fastrpc[audio]: getenv %s -> \"%s\"\n", theirs, libpath);
+			}
+			return 0;
+		}
 		return AEE_ENOSUCH;
+	}
 	case 19: {      /* fopen_with_env(env, delim, name, mode) -> FILE */
 		char variable[32];
 		uint32_t h = 0, e = 2;
@@ -1155,26 +1476,48 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 			return AEE_EBADPARM;
 		}
 		if (theirs[0] == '/') {
-			e = do_fopen(theirs, mode, &h);
+			e = do_fopen(d, theirs, mode, &h);
 		} else {
 			char joined[256];
 
-			snprintf(joined, sizeof(joined), "%s%s", strcmp(variable, "ADSP_AVS_CFG_PATH") == 0 ? "/vendor/etc/acdbdata/" :
-			    "/usr/lib/qcom/adsp/", theirs);
-			e = do_fopen(joined, mode, &h);
+			if (strcmp(variable, "ADSP_AVS_CFG_PATH") == 0) {
+				snprintf(joined, sizeof(joined), "/vendor/etc/acdbdata/%s", theirs);
+				e = do_fopen(d, joined, mode, &h);
+			} else {
+				snprintf(joined, sizeof(joined), "/vendor/dsp/adsp/%s", theirs);
+				e = do_fopen(d, joined, mode, &h);
+				if (e == 2) {
+					snprintf(joined, sizeof(joined), "/usr/lib/qcom/adsp/%s", theirs);
+					e = do_fopen(d, joined, mode, &h);
+				}
+			}
 		}
 		memcpy(out[0], &h, 4);
 		return e;
 	}
 	case 22: {      /* fileExists(name) -> u8 */
-		char path[256];
+		char path[256], alt[256];
 		uint8_t yes = 0;
 
 		if (out_length[0] < 1) {
 			return AEE_EBADPARM;
 		}
-		if (string_arg(in, 1, theirs, sizeof(theirs)) && norm_path(theirs, path, sizeof(path))) {
-			yes = (strcmp(path, "/") == 0 || pack_find(path) != NULL) ? 1 : 0;
+		if (string_arg(in, 1, theirs, sizeof(theirs))) {
+			bool ok = false;
+			if (theirs[0] != '/') {
+				snprintf(alt, sizeof(alt), "/vendor/dsp/adsp/%s", theirs);
+				ok = norm_path(alt, path, sizeof(path));
+			} else {
+				ok = norm_path(theirs, path, sizeof(path));
+			}
+			if (ok) {
+				lck_mtx_lock(&frpc_fs_lock);
+				yes = (strcmp(path, "/") == 0 || pack_find(path) != NULL) ? 1 : 0;
+				lck_mtx_unlock(&frpc_fs_lock);
+			}
+			if (d->pd == AUDIO_PD) {
+				tell("fastrpc[audio]: fileExists %s -> %u\n", theirs, yes);
+			}
 		}
 		out[0][0] = yes;
 		return 0;
@@ -1186,10 +1529,13 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 		if (!string_arg(in, 1, theirs, sizeof(theirs)) || !norm_path(theirs, path, sizeof(path)) || !path_writable(path)) {
 			return 13;
 		}
+		lck_mtx_lock(&frpc_fs_lock);
 		if ((f = pack_find(path)) == NULL) {
+			lck_mtx_unlock(&frpc_fs_lock);
 			return 2;
 		}
 		f->gone = true;
+		lck_mtx_unlock(&frpc_fs_lock);
 		return 0;
 	}
 	case 26: {      /* opendir(name) -> DIR (u64) */
@@ -1199,66 +1545,82 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 		if (!string_arg(in, 1, theirs, sizeof(theirs)) || out_length[0] < 8) {
 			return AEE_EBADPARM;
 		}
-		e = do_opendir(theirs, &dir);
+		e = do_opendir(d, theirs, &dir);
 		memcpy(out[0], &dir, 8);
 		return e;
 	}
 	case 27: {      /* closedir(DIR) */
-		uint64_t d = q0 - FRPC_HANDLE;
+		uint64_t idx = q0 - FRPC_HANDLE;
 
-		if (q0 < FRPC_HANDLE || d >= FRPC_DIRS || !frpc_dirs[d].used) {
+		lck_mtx_lock(&frpc_fs_lock);
+		if (q0 < FRPC_HANDLE || idx >= FRPC_DIRS || !frpc_dirs[idx].used) {
+			lck_mtx_unlock(&frpc_fs_lock);
 			return AEE_EBADPARM;
 		}
-		kfree_data(frpc_dirs[d].names, sizeof(*frpc_dirs[d].names) * FRPC_FILES);
-		frpc_dirs[d].used = false;
+		kfree_data(frpc_dirs[idx].names, sizeof(*frpc_dirs[idx].names) * FRPC_FILES);
+		frpc_dirs[idx].used = false;
+		lck_mtx_unlock(&frpc_fs_lock);
 		return 0;
 	}
 	case 28: {      /* readdir(DIR) -> {ino, name[256], eof} */
-		uint64_t d = q0 - FRPC_HANDLE;
+		uint64_t idx = q0 - FRPC_HANDLE;
 
-		if (q0 < FRPC_HANDLE || d >= FRPC_DIRS || !frpc_dirs[d].used || out_length[0] < 264) {
+		lck_mtx_lock(&frpc_fs_lock);
+		if (q0 < FRPC_HANDLE || idx >= FRPC_DIRS || !frpc_dirs[idx].used || out_length[0] < 264) {
+			lck_mtx_unlock(&frpc_fs_lock);
 			return AEE_EBADPARM;
 		}
 		bzero(out[0], 264);
-		if (frpc_dirs[d].at >= frpc_dirs[d].n) {
+		if (frpc_dirs[idx].at >= frpc_dirs[idx].n) {
 			out[0][260] = 1;
 		} else {
-			const char *name = frpc_dirs[d].names[frpc_dirs[d].at++];
-			uint32_t ino = frpc_dirs[d].at + 2;
+			const char *name = frpc_dirs[idx].names[frpc_dirs[idx].at++];
+			uint32_t ino = frpc_dirs[idx].at + 2;
 
 			memcpy(out[0], &ino, 4);
 			strlcpy((char *)out[0] + 4, name, 255);
 		}
+		lck_mtx_unlock(&frpc_fs_lock);
 		return 0;
 	}
 	case 29: {      /* mkdir(name, mode) */
 		char path[256];
 		struct frpc_file *f;
+		uint32_t rc;
 
 		if (!string_arg(in, 1, theirs, sizeof(theirs)) || !norm_path(theirs, path, sizeof(path)) || !path_writable(path)) {
 			return 13;
 		}
+		lck_mtx_lock(&frpc_fs_lock);
 		if ((f = pack_find(path)) != NULL) {
-			return f->dir ? 0 : 17;
+			rc = f->dir ? 0 : 17;
+		} else {
+			rc = pack_make(path, true) ? 0 : AEE_ENOMEMORY;
 		}
-		return pack_make(path, true) ? 0 : AEE_ENOMEMORY;
+		lck_mtx_unlock(&frpc_fs_lock);
+		return rc;
 	}
 	case 31: {      /* stat(name) -> 96 bytes */
 		if (!string_arg(in, 1, theirs, sizeof(theirs)) || out_length[0] < 96) {
 			return AEE_EBADPARM;
 		}
-		return do_stat(theirs, out[0]);
+		return do_stat(d, theirs, out[0]);
 	}
 	case 32: {      /* ftrunc(FILE, length) */
-		struct frpc_file *f = handle_file(w0);
+		struct frpc_file *f;
 
+		lck_mtx_lock(&frpc_fs_lock);
+		f = handle_file(w0);
 		if (f == NULL || !f->ours) {
+			lck_mtx_unlock(&frpc_fs_lock);
 			return AEE_EBADPARM;
 		}
 		if (w1 > f->size && !pack_grow(f, w1)) {
+			lck_mtx_unlock(&frpc_fs_lock);
 			return AEE_ENOMEMORY;
 		}
 		f->size = w1;
+		lck_mtx_unlock(&frpc_fs_lock);
 		return 0;
 	}
 	case 33: {      /* frename(from, to) */
@@ -1270,11 +1632,14 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 		    !path_writable(from) || !path_writable(to)) {
 			return 13;
 		}
+		lck_mtx_lock(&frpc_fs_lock);
 		if ((f = pack_find(from)) == NULL) {
+			lck_mtx_unlock(&frpc_fs_lock);
 			return 2;
 		}
 		g = pack_make(to, f->dir);
 		if (g == NULL) {
+			lck_mtx_unlock(&frpc_fs_lock);
 			return AEE_ENOMEMORY;
 		}
 		g->data = f->data;
@@ -1283,11 +1648,12 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 		g->ours = true;
 		f->gone = true;
 		f->cap = 0;
+		lck_mtx_unlock(&frpc_fs_lock);
 		return 0;
 	}
 	default:
-		if (refusals++ < 24) {
-			tell("fastrpc: the DSP asks apps_std for method %u: not served\n", method);
+		if (d->refusals++ < 24) {
+			tell("fastrpc[%s]: the DSP asks apps_std for method %u: not served\n", d->name, method);
 		}
 		return AEE_EUNSUPPORTED;
 	}
@@ -1295,7 +1661,7 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 
 /* apps_mem: request_map64 (2): {heap, local flags, remote flags, -, vin, length} -> {vapps, vadsp} */
 static uint32_t
-apps_mem(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_t *out_length)
+apps_mem(struct frpc_dom *d, uint32_t method, const struct buffers *in, uint8_t **out, const uint32_t *out_length)
 {
 	struct {
 		int32_t process;
@@ -1313,9 +1679,16 @@ apps_mem(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 	int32_t value = -1;
 	int error;
 
+	if (method == 1 || method == 3) {
+		/* apps_mem_request_unmap / apps_mem_request_unmap64 */
+		if (d->pd == AUDIO_PD) {
+			tell("fastrpc[audio]: apps_mem unmap (method %u): ok\n", method);
+		}
+		return 0;
+	}
 	if (method != 2 || out_length[0] < 16) {
-		if (refusals++ < 24) {
-			tell("fastrpc: the DSP asks apps_mem for method %u: not served\n", method);
+		if (d->refusals++ < 24) {
+			tell("fastrpc[%s]: the DSP asks apps_mem for method %u: not served\n", d->name, method);
 		}
 		return AEE_EUNSUPPORTED;
 	}
@@ -1323,30 +1696,67 @@ apps_mem(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 		memcpy(&length, in->b[0].data + 24, 8);
 	}
 	length = (length + 4095) & ~4095ull;
-	if (!(rflags & 0x1000) || length == 0 || pool_used + length > POOL_PAGES * 4096ull) {
-		tell("fastrpc: the DSP asks for %llu bytes (flags %#x): %s\n", length, rflags,
-		    !(rflags & 0x1000) ? "not a request for pages, not served" : "more than there is");
+	if (rflags == 0x4u || rflags == 0x8u) {
+		/*
+		 * ADSP_MMAP_HEAP_ADDR (0x4) / ADSP_MMAP_REMOTE_HEAP_ADDR (0x8):
+		 * Hexagon maps these directly as physical addresses assigned to ADSP via TrustZone
+		 * (NOT through the APPS SMMU stream). Hand out contiguous ADSP-assigned physical memory.
+		 */
+		if (length == 0 || d->rheap_pa == 0 || d->rheap_used + length > AUDIO_DYN_HEAP_SIZE) {
+			tell("fastrpc[%s]: the DSP asks for %llu bytes remote heap (flags %#x): no ADSP-assigned heap left\n",
+			    d->name, length, rflags);
+			return AEE_ENOMEMORY;
+		}
+		bzero(&request, sizeof(request));
+		request.process = (int32_t)d->process;
+		request.flags = rflags;
+		request.num = sizeof(pages);
+		pages.address = d->rheap_pa + AUDIO_INIT_HEAP_SIZE + d->rheap_used;
+		pages.size = length;
+		args[0] = (struct frpc_arg){ &request, sizeof(request) };
+		args[1] = (struct frpc_arg){ &pages, sizeof(pages) };
+		args[2] = (struct frpc_arg){ &answer, sizeof(answer) };
+		error = frpc_call(d, HANDLE_PROCESS, SCALARS(4, 2, 1), args, true, &value);
+		if (error != 0 || value != 0) {
+			tell("fastrpc[%s]: %llu bytes remote heap (flags %#x, phys %#llx): mapping failed (%d, DSP %d / %#x)\n",
+			    d->name, length, rflags, pages.address, error, value, (uint32_t)value);
+			space_faults(d, "after apps_mem rheap");
+			return AEE_EFAILED;
+		}
+		d->rheap_used += length;
+		memcpy(out[0], &zero, 8);
+		answer &= 0xffffffffull;
+		memcpy(out[0] + 8, &answer, 8);
+		tell("fastrpc[%s]: %llu KB remote heap (flags %#x, phys %#llx) given to the DSP, at its %#llx\n",
+		    d->name, length / 1024, rflags, pages.address, answer);
+		return 0;
+	}
+	if (!(rflags & 0x1000u) || length == 0 || d->pool_used + length > POOL_PAGES * 4096ull) {
+		tell("fastrpc[%s]: the DSP asks for %llu bytes (flags %#x): %s\n", d->name, length, rflags,
+		    !(rflags & 0x1000u) ? "not a request for pages, not served" : "more than there is");
 		return AEE_ENOMEMORY;
 	}
 	bzero(&request, sizeof(request));
-	request.process = (int32_t)OUR_PROCESS;
-	request.flags = 0x1000;
+	request.process = (int32_t)d->process;
+	request.flags = rflags;
 	request.num = sizeof(pages);
-	pages.address = dsp_address(pool + pool_used);
+	pages.address = dsp_address(d, d->pool + d->pool_used);
 	pages.size = length;
 	args[0] = (struct frpc_arg){ &request, sizeof(request) };
 	args[1] = (struct frpc_arg){ &pages, sizeof(pages) };
 	args[2] = (struct frpc_arg){ &answer, sizeof(answer) };
-	error = frpc_call(HANDLE_PROCESS, SCALARS(4, 2, 1), args, true, &value);
+	error = frpc_call(d, HANDLE_PROCESS, SCALARS(4, 2, 1), args, true, &value);
 	if (error != 0 || value != 0) {
-		tell("fastrpc: %llu bytes for the DSP: the mapping failed (%d, the DSP's %d)\n", length, error, value);
+		tell("fastrpc[%s]: %llu bytes (flags %#x) for the DSP: the mapping failed (%d, the DSP's %d / %#x)\n",
+		    d->name, length, rflags, error, value, (uint32_t)value);
+		space_faults(d, "after apps_mem");
 		return AEE_EFAILED;
 	}
-	pool_used += (uint32_t)length;
+	d->pool_used += (uint32_t)length;
 	memcpy(out[0], &zero, 8);
 	answer &= 0xffffffffull;
 	memcpy(out[0] + 8, &answer, 8);
-	tell("fastrpc: %llu KB of ours given to the DSP, at its %#llx\n", length / 1024, answer);
+	tell("fastrpc[%s]: %llu KB (flags %#x) of ours given to the DSP, at its %#llx\n", d->name, length / 1024, rflags, answer);
 	return 0;
 }
 
@@ -1435,15 +1845,17 @@ out_sizes(uint32_t handle, uint32_t method, const struct buffers *in, uint32_t c
 	} else {
 		return count == 0;
 	}
-	return sizes[1] <= 64 * 1024;
+	return sizes[1] <= 256 * 1024;
 }
 
 #define NEXT_IN                 (68 * 1024)     /* supports fwrite up to 64 KB from the DSP */
-#define NEXT_OUT                (68 * 1024)     /* supports fread up to 64 KB to the DSP */
+#define NEXT_OUT                (260 * 1024)    /* supports fread up to 256 KB to the DSP (.so loading) */
+#define OUT_BUF_SIZE            (256 * 1024 + 264)
 
 static void
-frpc_thread(__unused void *parameter, __unused wait_result_t result)
+frpc_thread(void *parameter, __unused wait_result_t result)
 {
+	struct frpc_dom *d = (struct frpc_dom *)parameter;
 	uint8_t *in_packed = NULL, *out_packed = NULL, *out[MAX_ARGS] = { NULL };
 	uint32_t out_length[MAX_ARGS] = { 0 }, packed_length = 0, prev_context = 0, prev_result = 0xffffffffu, calls = 0;
 	uint32_t listener = 0, handle_out = 0;
@@ -1453,44 +1865,80 @@ frpc_thread(__unused void *parameter, __unused wait_result_t result)
 	int error;
 	unsigned waited;
 
-	for (waited = 0; waited < 15000 && frpc.wanted && !hakios_adsp_fastrpc_open(); waited += 10) {
+	for (waited = 0; waited < 15000 && d->wanted && !hakios_adsp_fastrpc_open(); waited += 10) {
 		sleep_ms(10);
 	}
 	if (!hakios_adsp_fastrpc_open()) {
-		tell("fastrpc: the DSP's channel \"fastrpcglink-apps-dsp\" is not open: the sensors' domain is not served\n");
+		tell("fastrpc[%s]: the DSP's channel \"fastrpcglink-apps-dsp\" is not open: domain not served\n", d->name);
 		goto out;
 	}
-	if (!pack_load()) {
-		tell("fastrpc: no /hakios/share/sensors.pack loaded: the sensors' domain has no files to read\n");
+	if (!pack_load(d)) {
+		tell("fastrpc[%s]: no /hakios/share/sensors.pack loaded: domain has no files to read\n", d->name);
 	}
 	lck_mtx_lock(&hakios_smmu_lock);
-	if (kmem_alloc(kernel_map, &pool, POOL_PAGES * 4096, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
-		pool = 0;
+	if (d->pool == 0 && kmem_alloc(kernel_map, &d->pool, POOL_PAGES * 4096, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		d->pool = 0;
 	}
-	error = pool != 0 && space_find() && space_on() ? 0 : ENOMEM;
+	d->pool_used = CALL_BYTES;
+	error = d->pool != 0 && space_find(d) && space_on(d) ? 0 : ENOMEM;
 	lck_mtx_unlock(&hakios_smmu_lock);
 	if (error != 0) {
-		tell("fastrpc: no memory the DSP can see: the sensors' domain is not served\n");
+		tell("fastrpc[%s]: no memory the DSP can see: domain not served\n", d->name);
 		goto out;
 	}
 	in_packed = kalloc_data(NEXT_IN, Z_WAITOK | Z_ZERO);
 	out_packed = kalloc_data(NEXT_OUT, Z_WAITOK | Z_ZERO);
 	for (unsigned i = 0; i < MAX_ARGS; i++) {
-		out[i] = kalloc_data(64 * 1024 + 264, Z_WAITOK | Z_ZERO);
+		out[i] = kalloc_data(i == 1 ? OUT_BUF_SIZE : 4096, Z_WAITOK | Z_ZERO);
 	}
 	if (in_packed == NULL || out_packed == NULL || out[MAX_ARGS - 1] == NULL) {
 		goto out;
 	}
 
-	/* attach to the sensors' domain: {our process} */
-	{
-		int32_t process = (int32_t)OUR_PROCESS;
+	/* attach to the static PD */
+	if (d->pd == AUDIO_PD) {
+		/*
+		 * AudioPD is a static user PD attached via FASTRPC_RMID_INIT_CREATE_STATIC (method 8, 3 in, 0 out):
+		 *   args[0]: { client_id, namelen, pageslen }
+		 *   args[1]: "audiopd\0"
+		 *   args[2]: { phys_addr, size } (TrustZone-assigned ADSP remote heap)
+		 * Matches Linux drivers/misc/fastrpc.c fastrpc_init_create_static_process().
+		 */
+		static const char pd_name[] = "audiopd";
+		struct {
+			int32_t client_id;
+			uint32_t namelen;
+			uint32_t pageslen;
+		} inbuf = { (int32_t)d->process, (uint32_t)sizeof(pd_name), 0u };
+		struct {
+			uint64_t addr;
+			uint64_t size;
+		} pages = { 0u, 0u };
+
+		if (frpc_audio_heap_setup(d)) {
+			inbuf.pageslen = 1u;
+			pages.addr = d->rheap_pa;
+			pages.size = AUDIO_INIT_HEAP_SIZE;
+		}
+		args[0] = (struct frpc_arg){ &inbuf, sizeof(inbuf) };
+		args[1] = (struct frpc_arg){ (void *)(uintptr_t)pd_name, sizeof(pd_name) };
+		args[2] = (struct frpc_arg){ &pages, sizeof(pages) };
+		error = frpc_call(d, HANDLE_PROCESS, SCALARS(8, 3, 0), args, true, &value);
+		tell("fastrpc[%s]: attach static PD \"%s\" (domain %u, heap %#llx/%llu KB): %s (the DSP says %d / %#x)\n",
+		    d->name, pd_name, d->pd, pages.addr, pages.size / 1024u,
+		    error ? "NOT ANSWERED" : value ? "REFUSED" : "done", value, (uint32_t)value);
+		space_faults(d, "after the attach");
+		if (error != 0 || value != 0) {
+			goto out;
+		}
+	} else {
+		int32_t process = (int32_t)d->process;
 
 		args[0] = (struct frpc_arg){ &process, sizeof(process) };
-		error = frpc_call(HANDLE_PROCESS, SCALARS(0, 1, 0), args, true, &value);
-		tell("fastrpc: attach to the sensors' domain: %s (the DSP says %d / %#x)\n",
-		    error ? "NOT ANSWERED" : value ? "REFUSED" : "done", value, (uint32_t)value);
-		space_faults("after the attach");
+		error = frpc_call(d, HANDLE_PROCESS, SCALARS(0, 1, 0), args, true, &value);
+		tell("fastrpc[%s]: attach to domain %u: %s (the DSP says %d / %#x)\n",
+		    d->name, d->pd, error ? "NOT ANSWERED" : value ? "REFUSED" : "done", value, (uint32_t)value);
+		space_faults(d, "after the attach");
 		if (error != 0 || value != 0) {
 			goto out;
 		}
@@ -1505,28 +1953,28 @@ frpc_thread(__unused void *parameter, __unused wait_result_t result)
 		args[1] = (struct frpc_arg){ (void *)(uintptr_t)name, sizeof(name) };
 		args[2] = (struct frpc_arg){ prim_out, sizeof(prim_out) };
 		args[3] = (struct frpc_arg){ error_text, sizeof(error_text) };
-		error = frpc_call(HANDLE_REMOTECTL, SCALARS(0, 2, 2), args, false, &value);
+		error = frpc_call(d, HANDLE_REMOTECTL, SCALARS(0, 2, 2), args, false, &value);
 		error_text[sizeof(error_text) - 1] = 0;
-		tell("fastrpc: open \"%s\": %s (the DSP says %d, handle %u, error %u \"%s\")\n", name,
+		tell("fastrpc[%s]: open \"%s\": %s (the DSP says %d, handle %u, error %u \"%s\")\n", d->name, name,
 		    error ? "NOT ANSWERED" : "answered", value, prim_out[0], prim_out[1], error_text);
 		if (error != 0 || value != 0 || prim_out[1] != 0) {
 			goto out;
 		}
 		listener = prim_out[0];
 	}
-	error = frpc_call(listener, SCALARS(0, 0, 0), args, false, &value);
-	tell("fastrpc: our listener registered: %s (the DSP says %d)\n", error ? "NOT ANSWERED" : "answered", value);
+	error = frpc_call(d, listener, SCALARS(0, 0, 0), args, false, &value);
+	tell("fastrpc[%s]: our listener registered: %s (the DSP says %d)\n", d->name, error ? "NOT ANSWERED" : "answered", value);
 	if (error != 0 || value != 0) {
 		goto out;
 	}
-	error = frpc_call(HANDLE_LISTENER, SCALARS(3, 0, 0), args, false, &value);
-	tell("fastrpc: the listener's init2: %s (the DSP says %d); now serving the sensors' domain\n",
-	    error ? "NOT ANSWERED" : "answered", value);
+	error = frpc_call(d, HANDLE_LISTENER, SCALARS(3, 0, 0), args, false, &value);
+	tell("fastrpc[%s]: the listener's init2: %s (the DSP says %d); now serving domain %u\n",
+	    d->name, error ? "NOT ANSWERED" : "answered", value, d->pd);
 	if (error != 0 || value != 0) {
 		goto out;
 	}
 
-	while (frpc.wanted) {
+	while (d->wanted) {
 		uint32_t prim_in[4] = { prev_context, prev_result, packed_length, NEXT_IN }, prim_out[4] = { 0, 0, 0, 0 };
 		uint32_t sc, method, count_out, sizes[MAX_ARGS];
 		struct buffers in;
@@ -1535,10 +1983,10 @@ frpc_thread(__unused void *parameter, __unused wait_result_t result)
 		args[1] = (struct frpc_arg){ out_packed, packed_length };
 		args[2] = (struct frpc_arg){ prim_out, sizeof(prim_out) };
 		args[3] = (struct frpc_arg){ in_packed, NEXT_IN };
-		error = frpc_call(HANDLE_LISTENER, SCALARS(4, 2, 2), args, false, &value);
+		error = frpc_call(d, HANDLE_LISTENER, SCALARS(4, 2, 2), args, false, &value);
 		if (error != 0 || value != 0) {
-			tell("fastrpc: next2: %s (the DSP says %d): the sensors' domain is no longer served\n",
-			    error ? "NOT ANSWERED" : "refused", value);
+			tell("fastrpc[%s]: next2: %s (the DSP says %d): domain %u is no longer served\n",
+			    d->name, error ? "NOT ANSWERED" : "refused", value, d->pd);
 			break;
 		}
 		prev_context = prim_out[0];
@@ -1558,9 +2006,9 @@ frpc_thread(__unused void *parameter, __unused wait_result_t result)
 			in.b[0].length -= 4;
 		}
 		if (!out_sizes(handle_out, method, &in, count_out, sizes)) {
-			if (refusals++ < 24) {
-				tell("fastrpc: the DSP calls our handle %u method %u (scalars %#x): not served\n",
-				    handle_out, method, sc);
+			if (d->refusals++ < 24) {
+				tell("fastrpc[%s]: the DSP calls our handle %u method %u (scalars %#x): not served\n",
+				    d->name, handle_out, method, sc);
 			}
 			prev_result = AEE_EUNSUPPORTED;
 			continue;
@@ -1569,30 +2017,21 @@ frpc_thread(__unused void *parameter, __unused wait_result_t result)
 			out_length[i] = sizes[i];
 			bzero(out[i], sizes[i]);
 		}
-		prev_result = handle_out == 0 ? remotectl(method, &in, out, out_length) :
-		    handle_out == 1 ? apps_std(method, &in, out, out_length) :
-		    handle_out == 2 ? apps_mem(method, &in, out, out_length) : AEE_EUNSUPPORTED;
+		prev_result = handle_out == 0 ? remotectl(d, method, &in, out, out_length) :
+		    handle_out == 1 ? apps_std(d, method, &in, out, out_length) :
+		    handle_out == 2 ? apps_mem(d, method, &in, out, out_length) : AEE_EUNSUPPORTED;
 		packed_length = pack(out_packed, NEXT_OUT, out, out_length, count_out);
 		if (calls == 1 || calls % 200 == 0) {
-			tell("fastrpc: %u calls served: %u opens, %u reads, %u writes, %u missing, %u refused\n",
-			    calls, opens, reads, writes, missing, refusals);
+			tell("fastrpc[%s]: %u calls served: %u opens, %u reads, %u writes, %u missing, %u refused\n",
+			    d->name, calls, d->opens, d->reads, d->writes, d->missing, d->refusals);
 		}
 	}
 out:
-	tell("fastrpc: the sensors' domain served for %u calls: %u opens, %u reads, %u writes, %u missing, %u refused\n",
-	    calls, opens, reads, writes, missing, refusals);
-	for (unsigned i = 0; i < FRPC_OPEN; i++) {
-		frpc_open[i].used = false;
-	}
-	for (unsigned i = 0; i < FRPC_DIRS; i++) {
-		if (frpc_dirs[i].used && frpc_dirs[i].names != NULL) {
-			kfree_data(frpc_dirs[i].names, sizeof(*frpc_dirs[i].names) * FRPC_FILES);
-			frpc_dirs[i].used = false;
-		}
-	}
+	tell("fastrpc[%s]: domain %u served for %u calls: %u opens, %u reads, %u writes, %u missing, %u refused\n",
+	    d->name, d->pd, calls, d->opens, d->reads, d->writes, d->missing, d->refusals);
 	for (unsigned i = 0; i < MAX_ARGS; i++) {
 		if (out[i] != NULL) {
-			kfree_data(out[i], 64 * 1024 + 264);
+			kfree_data(out[i], i == 1 ? OUT_BUF_SIZE : 4096);
 		}
 	}
 	if (in_packed != NULL) {
@@ -1601,36 +2040,64 @@ out:
 	if (out_packed != NULL) {
 		kfree_data(out_packed, NEXT_OUT);
 	}
-	frpc.runs = false;
+	d->runs = false;
 	thread_terminate(current_thread());
 }
 
-void
-hakios_fastrpc_dsp_up(void)
+static void
+frpc_start_domain(struct frpc_dom *d)
 {
-	uint32_t on = 0;
 	thread_t thread;
 
-	if (!PE_parse_boot_argn("sensors", &on, sizeof(on)) || on == 0 || frpc.runs) {
+	if (d->runs) {
 		return;
 	}
-	frpc.wanted = true;
-	frpc.runs = true;
-	if (kernel_thread_start(frpc_thread, NULL, &thread) != KERN_SUCCESS) {
-		frpc.runs = false;
+	d->wanted = true;
+	d->runs = true;
+	if (kernel_thread_start(frpc_thread, d, &thread) != KERN_SUCCESS) {
+		d->runs = false;
 		return;
 	}
 	thread_deallocate(thread);
 }
 
 void
+hakios_fastrpc_dsp_up(void)
+{
+	uint32_t on = 0, audiopd = 1;
+
+	if (PE_parse_boot_argn("sensors", &on, sizeof(on)) && on != 0) {
+		frpc_start_domain(&frpc_doms[0]);
+	}
+	if (hakios_board_has(HAKIOS_HAS_CAMERA_SM8735) || hakios_board_has(HAKIOS_HAS_GPU_A8XX)) {
+		PE_parse_boot_argn("audiopd", &audiopd, sizeof(audiopd));
+		if (audiopd != 0) {
+			frpc_start_domain(&frpc_doms[1]);
+		}
+	}
+}
+
+void
 hakios_fastrpc_dsp_down(void)
 {
-	frpc.wanted = false;
-	for (unsigned ms = 0; ms < 2000 && frpc.runs; ms += 10) {
+	for (unsigned i = 0; i < FRPC_DOMAINS; i++) {
+		frpc_doms[i].wanted = false;
+	}
+	for (unsigned ms = 0; ms < 2000; ms += 10) {
+		bool any = false;
+		for (unsigned i = 0; i < FRPC_DOMAINS; i++) {
+			if (frpc_doms[i].runs) {
+				any = true;
+			}
+		}
+		if (!any) {
+			break;
+		}
 		sleep_ms(10);
 	}
 	lck_mtx_lock(&hakios_smmu_lock);
-	space_off();
+	for (unsigned i = 0; i < FRPC_DOMAINS; i++) {
+		space_off(&frpc_doms[i]);
+	}
 	lck_mtx_unlock(&hakios_smmu_lock);
 }

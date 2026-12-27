@@ -486,8 +486,8 @@ onyx_mic_up(void)
 	}
 	PE_parse_boot_argn("mic_gain", &gain, sizeof(gain));    /* 1.5 dB a step, 12 the most Xiaomi uses */
 	gain = MIN(gain, 12u);
-	/* (Xiaomi's paths: 18 dB on one microphone by itself, none in a call, where the DSP's own gain follows) */
-	level = rec_voice ? 0 : 18;
+	/* (Xiaomi's paths: 18 dB on one microphone by itself, +6 dB in a call on bottom mic for crisp voice without overload) */
+	level = rec_voice ? 6 : 18;
 	PE_parse_boot_argn("mic_volume", &level, sizeof(level));
 	level = MIN(level, 40u);
 	/* the tree's third supply of the codec, its biases' 3.3 V, before the codec is asked for one */

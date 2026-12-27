@@ -69,6 +69,7 @@ void hakios_camera_quiesce(void);      /* whatever of them was switched on, off:
 bool hakios_speaker_prepare(const uint8_t *acf, uint64_t size);       /* found, reset, configured: powered down, muted */
 bool hakios_speaker_check_pll(uint16_t *out_status); /* safe BCLK probe: PWDN=0 with AMPPD=1/HMUTE=1, reads SYSST, restores PWDN=1 */
 bool hakios_speaker_start(void);       /* powered up and unmuted at the lowest volume: only while the I2S clock runs */
+bool hakios_speaker_voice_route(bool loudspeaker, uint32_t below); /* switch Onyx AW88261 between earpiece (0x34 Receiver + spksw HIGH, 0x35 off) and loudspeaker (both Music + spksw LOW) */
 bool hakios_speaker_volume(uint32_t below, uint32_t step_ms); /* below Android's level, in eighths of a dB; 6 dB a step */
 bool hakios_speaker_healthy(void);     /* no fault reported; on one, both are powered down at once */
 void hakios_speaker_stop(void);        /* faded out, muted, powered down, in Android's order; after a power-down at once

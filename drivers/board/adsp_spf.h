@@ -134,13 +134,14 @@ static struct {
 	volatile bool answered;
 	uint32_t waited_token, next_token;
 	uint32_t opcode, token, from_port, length, words[64];
-	uint32_t in, out;
+	uint32_t in, out, voice_ev;
 	volatile uint32_t written, written_bad, read;
 	uint32_t written_status;
 	volatile uint64_t written_us;
 } gpr = { .next_token = 1 };
 
 static bool spf_up;
+static volatile bool spf_voice_active;
 
 static void
 gpr_input(const uint8_t *data, uint32_t length)
@@ -178,9 +179,12 @@ gpr_input(const uint8_t *data, uint32_t length)
 		__atomic_fetch_add(&gpr.read, 1u, __ATOMIC_RELEASE);
 		return;
 	}
-	if (gpr.in <= 32) {
+	if (gpr.in <= 32 || (spf_voice_active && h.opcode != GPR_BASIC_RSP_RESULT && gpr.voice_ev < 64u)) {
 		uint32_t w[4] = { 0, 0, 0, 0 };
 
+		if (spf_voice_active && h.opcode != GPR_BASIC_RSP_RESULT) {
+			gpr.voice_ev++;
+		}
 		memcpy(w, data + hdr_len, pay_len < sizeof(w) ? pay_len : sizeof(w));
 		printf("adsp: gpr: < from %#x (dom %u) to %#x (dom %u): opcode %#x token %u %u bytes: %#x %#x %#x %#x\n",
 		    h.src_port, h.src_domain, h.dst_port, h.dst_domain, h.opcode, h.token, pay_len, w[0], w[1], w[2], w[3]);
@@ -1364,56 +1368,30 @@ spf_feeder_thread(__unused void *parameter, __unused wait_result_t result)
 			}
 			__atomic_store_n(&spf_ring_tail, tail + take, __ATOMIC_RELEASE);
 
-			/* Synthesize incoming ringtone or local outgoing ringback when iOS is silent */
+			/* Synthesize local outgoing ringback when iOS is silent (incoming calls use native iOS ringtones) */
 			{
-				bool rh = spf_voice_rings_here;
-				bool rt = !rh && spf_voice_rings_there;
+				bool rt = !spf_voice_rings_here && spf_voice_rings_there;
 				uint64_t ios_t = __atomic_load_n(&spf_ios_sound_us, __ATOMIC_ACQUIRE);
 				uint64_t now_t = now_us();
 				bool ios_silent = (ios_t == 0 || now_t < ios_t || (now_t - ios_t) > 300000ull);
 
-				if ((rh || rt) && ios_silent && logged_drain) {
+				if (rt && ios_silent && logged_drain) {
 					if (!was_call_tone) {
 						call_tone_pos = 0;
 						was_call_tone = true;
 					}
-					if (rh) {
-						/* Wait 1.5 s (72000 frames) so iOS can play the user's selected ringtone first;
-						 * only synthesize fallback chime (1.0 s ON / 2.0 s OFF) if iOS remains silent. */
-						bool emitted = false;
-						for (uint32_t i = 0; i < SPF_PERIOD_FRAMES; i++) {
-							uint32_t t = call_tone_pos++;
-							int16_t s = 0;
-							if (t >= 72000u) {
-								uint32_t pos = (t - 72000u) % 144000u;
-								if (pos < 48000u) {
-									uint32_t idx = ((pos / 2400u) & 1u) ? (pos % 48u) : ((pos * 4u / 5u) % 48u);
-									s = (int16_t)(spf_tone_1khz[idx] * 2);
-									emitted = true;
-								}
-							}
-							dst[2 * i] = s;
-							dst[2 * i + 1] = s;
+					/* Outgoing local ringback: 425 Hz, 1.0 s ON / 3.5 s OFF */
+					for (uint32_t i = 0; i < SPF_PERIOD_FRAMES; i++) {
+						uint32_t pos = call_tone_pos++ % 216000u;
+						int16_t s = 0;
+						if (pos < 48000u) {
+							s = spf_tone_1khz[(pos * 17u / 40u) % 48u];
 						}
-						if (emitted) {
-							__atomic_store_n(&spf_last_sound_us, now_t, __ATOMIC_RELEASE);
-						}
-					} else {
-						/* Outgoing local ringback: 425 Hz, 1.0 s ON / 3.5 s OFF */
-						for (uint32_t i = 0; i < SPF_PERIOD_FRAMES; i++) {
-							uint32_t pos = call_tone_pos++ % 216000u;
-							int16_t s = 0;
-							if (pos < 48000u) {
-								s = spf_tone_1khz[(pos * 17u / 40u) % 48u];
-							}
-							dst[2 * i] = s;
-							dst[2 * i + 1] = s;
-						}
-						__atomic_store_n(&spf_last_sound_us, now_t, __ATOMIC_RELEASE);
+						dst[2 * i] = s;
+						dst[2 * i + 1] = s;
 					}
-				} else if (!rh && !rt) {
-					was_call_tone = false;
-				} else if (!ios_silent) {
+					__atomic_store_n(&spf_last_sound_us, now_t, __ATOMIC_RELEASE);
+				} else if (!rt || !ios_silent) {
 					was_call_tone = false;
 				}
 			}

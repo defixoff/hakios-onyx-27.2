@@ -141,9 +141,9 @@ speaker_hw_reset(bool active_low)
 	const struct hakios_board *b = hakios_board();
 
 	if (b->speaker.has_spksw) {
-		speaker_gpio_drive_ma(b->speaker.spksw, true, 16);
+		speaker_gpio_drive_ma(b->speaker.spksw, false, 16);
 		wait_ms(1);
-		say("speaker: spksw gpio%u driven high 16mA (cfg=%#x, reads %u)\n",
+		say("speaker: spksw gpio%u driven low 16mA (speaker, cfg=%#x, reads %u)\n",
 		    b->speaker.spksw, rd(GPIO_CFG(b->speaker.spksw)),
 		    (unsigned)(rd(GPIO_IO(b->speaker.spksw)) & 1u));
 	}
@@ -388,6 +388,17 @@ static struct amplifier amplifiers[2] = {
 	{ .device = 1, .temp_row = -1, .vbat_row = -1 },
 };
 static bool broken;                     /* something went wrong: both are powered down (or that is tried again), nothing more is done */
+static bool earpiece_mode;              /* true when amplifiers[0] (0x34) is in Receiver profile + spksw HIGH */
+
+/* Where Onyx's aw882xx_acf.bin "Receiver" profile differs from "Music" on 0x34 (slot 0, top/earpiece amp). */
+static const struct {
+	uint8_t reg;
+	uint16_t music, receiver;
+} onyx_aw_receiver[] = {
+	{ 0x04, 0x3240, 0x1240 }, { 0x05, 0x1011, 0x1010 }, { 0x09, 0x6672, 0x626d },
+	{ 0x10, 0xd008, 0xc408 }, { 0x11, 0x1f20, 0x47a2 }, { 0x60, 0x0ac8, 0x0fcd },
+	{ 0x61, 0x796c, 0x7938 },
+};
 
 /* The board's speaker { } taken: the bus's pins, each amplifier's address. False if the board file has none. */
 static bool
@@ -954,6 +965,148 @@ hakios_speaker_check_pll(uint16_t *out_status)
 	return locked;
 }
 
+static bool
+speaker_start_one(struct amplifier *a)
+{
+	uint16_t status = 0, interrupts = 0;
+	unsigned tries;
+
+	if (broken || !a->prepared) {
+		return false;
+	}
+	if (a->started) {
+		return true;
+	}
+	say("speaker: the amplifier %s: power-down off\n", a->where);
+	a->started = true;
+	if (!sysctrl(a, SYSCTRL_PWDN, false)) {
+		return false;
+	}
+	wait_ms(2);
+	for (tries = 0; tries < STATUS_TRIES; tries++) {
+		if (!get(a, AW_SYSST, &status)) {
+			power_down_now("the status could not be read");
+			return false;
+		}
+		if ((status & SYSST_PLL_CHECK) == SYSST_PLL_CHECK) {
+			break;
+		}
+		wait_ms(2);
+	}
+	say("speaker: the amplifier %s: status 0x%04x: its PLL %s\n", a->where, status, tries < STATUS_TRIES ?
+	    "IS LOCKED to the bit clock" : "DOES NOT LOCK: no clock?");
+	if (tries == STATUS_TRIES) {
+		power_down_now("an amplifier's PLL does not lock");
+		return false;
+	}
+	say("speaker: the amplifier %s: amplifier power-down off\n", a->where);
+	if (!sysctrl(a, SYSCTRL_AMPPD, false)) {
+		return false;
+	}
+	wait_ms(1);
+	for (tries = 0; tries < STATUS_TRIES; tries++) {
+		if (faulty(a, &status)) {
+			break;
+		}
+		if ((status & SYSST_CHECK) == SYSST_CHECK) {
+			break;
+		}
+		wait_ms(2);
+	}
+	say("speaker: the amplifier %s: status 0x%04x\n", a->where, status);
+	if ((status & SYSST_FAULTS) != 0 || (status & SYSST_PLL_CHECK) != SYSST_PLL_CHECK) {
+		power_down_now((status & SYSST_FAULTS) ? "an amplifier reports a fault" : "an amplifier lost its PLL lock");
+		return false;
+	}
+	if (!put(a, AW_I2SCTRL3, a->i2sctrl3) ||        /* the feedback on, as the profile has it */
+	    !sysctrl(a, SYSCTRL_ULS_HMUTE, false) || !sysctrl(a, SYSCTRL_HMUTE, false)) {
+		return false;
+	}
+	if (!get(a, AW_SYSINT, &interrupts) || !get(a, AW_SYSINT, &interrupts) || !put(a, AW_SYSINTM, SYSINTM_DEFAULT)) {
+		power_down_now("the interrupts could not be read");
+		return false;
+	}
+	if (faulty(a, &status)) {
+		say("speaker: the amplifier %s: status 0x%04x\n", a->where, status);
+		power_down_now("an amplifier reports a fault");
+		return false;
+	}
+	say("speaker: THE AMPLIFIER %s RUNS, unmuted at the lowest volume (status 0x%04x)\n", a->where, status);
+	return true;
+}
+
+static bool
+speaker_stop_one(struct amplifier *a)
+{
+	if (!a->started) {
+		return true;
+	}
+	say("speaker: the amplifier %s is stopped as Android's driver stops it\n", a->where);
+	if (!sysctrl(a, SYSCTRL_ULS_HMUTE, true)) {
+		return false;
+	}
+	while (a->volume < VOLUME_LOWEST) {
+		if (!set_volume(a, (uint16_t)(a->volume + VOLUME_STEP > VOLUME_LOWEST ? VOLUME_LOWEST : a->volume +
+		    VOLUME_STEP))) {
+			return false;
+		}
+		wait_ms(1);
+	}
+	if (!sysctrl(a, SYSCTRL_HMUTE, true) || !put(a, AW_I2SCTRL3, (uint16_t)(a->i2sctrl3 & ~I2SCTRL3_TXEN))) {
+		return false;
+	}
+	wait_ms(1);
+	if (!sysctrl(a, SYSCTRL_AMPPD, true) || !sysctrl(a, SYSCTRL_PWDN, true)) {
+		return false;
+	}
+	a->started = false;
+	say("speaker: THE AMPLIFIER %s IS POWERED DOWN\n", a->where);
+	return true;
+}
+
+/* Switch amplifiers[0] (0x34) between Receiver (earpiece) and Music (speaker) profile while stopped. */
+static bool
+speaker_apply_profile_0(bool receiver)
+{
+	struct amplifier *a = &amplifiers[0];
+	const struct hakios_board *b = hakios_board();
+
+	if (broken || !a->prepared || a->started) {
+		return false;
+	}
+	for (unsigned r = 0; r < sizeof(onyx_aw_receiver) / sizeof(onyx_aw_receiver[0]); r++) {
+		uint8_t reg = onyx_aw_receiver[r].reg;
+		uint16_t val = receiver ? onyx_aw_receiver[r].receiver : onyx_aw_receiver[r].music;
+
+		if (reg == AW_SYSCTRL) {
+			a->sysctrl = val;
+			val |= SYSCTRL_PWDN | SYSCTRL_AMPPD | SYSCTRL_HMUTE | SYSCTRL_ULS_HMUTE;
+			if (!put(a, reg, val)) {
+				return false;
+			}
+		} else if (reg == AW_SYSCTRL2) {
+			a->volume_at = (uint16_t)(((val & 0x3ff) >> 6) * VOLUME_STEP + (val & 0x3f));
+			a->volume_high = val & 0xfc00;
+			if (!set_volume(a, VOLUME_LOWEST)) {
+				return false;
+			}
+		} else {
+			if (!put(a, reg, val)) {
+				return false;
+			}
+		}
+	}
+	if (b->speaker.has_spksw) {
+		speaker_gpio_drive_ma(b->speaker.spksw, receiver, 16);
+		wait_ms(1);
+	}
+	earpiece_mode = receiver;
+	say("speaker: %s switched to %s profile (spksw gpio%u %s)\n", a->where,
+	    receiver ? "Receiver (EARPIECE)" : "Music (SPEAKER)",
+	    b->speaker.spksw, receiver ? "HIGH" : "LOW");
+	return true;
+}
+
 bool
 hakios_speaker_start(void)
 {
@@ -966,92 +1119,87 @@ hakios_speaker_start(void)
 	if (broken || !amplifiers[0].prepared || !amplifiers[1].prepared) {
 		return false;
 	}
+	if (earpiece_mode && hakios_board()->speaker.has_spksw) {
+		if (!speaker_stop_one(&amplifiers[0]) || !speaker_apply_profile_0(false)) {
+			return false;
+		}
+	}
 	for (unsigned i = 0; i < 2; i++) {
-		struct amplifier *a = &amplifiers[i];
-		uint16_t status = 0, interrupts = 0;
-		unsigned tries;
-
-		if (broken || !a->prepared) {
+		if (!speaker_start_one(&amplifiers[i])) {
 			return false;
 		}
-		say("speaker: the amplifier %s: power-down off\n", a->where);
-		a->started = true;
-		if (!sysctrl(a, SYSCTRL_PWDN, false)) {
-			return false;
-		}
-		wait_ms(2);
-		for (tries = 0; tries < STATUS_TRIES; tries++) {
-			if (!get(a, AW_SYSST, &status)) {
-				power_down_now("the status could not be read");
-				return false;
-			}
-			if ((status & SYSST_PLL_CHECK) == SYSST_PLL_CHECK) {
-				break;
-			}
-			wait_ms(2);
-		}
-		say("speaker: the amplifier %s: status 0x%04x: its PLL %s\n", a->where, status, tries < STATUS_TRIES ?
-		    "IS LOCKED to the bit clock" : "DOES NOT LOCK: no clock?");
-		if (tries == STATUS_TRIES) {
-			power_down_now("an amplifier's PLL does not lock");
-			return false;
-		}
-		say("speaker: the amplifier %s: amplifier power-down off\n", a->where);
-		if (!sysctrl(a, SYSCTRL_AMPPD, false)) {
-			return false;
-		}
-		wait_ms(1);
-		for (tries = 0; tries < STATUS_TRIES; tries++) {
-			if (faulty(a, &status)) {
-				break;
-			}
-			if ((status & SYSST_CHECK) == SYSST_CHECK) {
-				break;
-			}
-			wait_ms(2);
-		}
-		say("speaker: the amplifier %s: status 0x%04x\n", a->where, status);
-		if ((status & SYSST_FAULTS) != 0 || (status & SYSST_PLL_CHECK) != SYSST_PLL_CHECK) {
-			power_down_now((status & SYSST_FAULTS) ? "an amplifier reports a fault" : "an amplifier lost its PLL lock");
-			return false;
-		}
-		if (!put(a, AW_I2SCTRL3, a->i2sctrl3) ||        /* the feedback on, as the profile has it */
-		    !sysctrl(a, SYSCTRL_ULS_HMUTE, false) || !sysctrl(a, SYSCTRL_HMUTE, false)) {
-			return false;
-		}
-		if (!get(a, AW_SYSINT, &interrupts) || !get(a, AW_SYSINT, &interrupts) || !put(a, AW_SYSINTM, SYSINTM_DEFAULT)) {
-			power_down_now("the interrupts could not be read");
-			return false;
-		}
-		if (faulty(a, &status)) {
-			say("speaker: the amplifier %s: status 0x%04x\n", a->where, status);
-			power_down_now("an amplifier reports a fault");
-			return false;
-		}
-		say("speaker: THE AMPLIFIER %s RUNS, unmuted at the lowest volume (status 0x%04x)\n", a->where, status);
 	}
 	return true;
+}
+
+bool
+hakios_speaker_voice_route(bool loudspeaker, uint32_t below)
+{
+	const struct hakios_board *b = hakios_board();
+
+	if (broken || !amplifiers[0].prepared || !amplifiers[1].prepared) {
+		return false;
+	}
+	if (!loudspeaker) {
+		/* Earpiece: power down bottom loudspeaker (0x35), run top amp (0x34) in Receiver profile + spksw HIGH */
+		if (!speaker_stop_one(&amplifiers[1])) {
+			return false;
+		}
+		if (!earpiece_mode || !amplifiers[0].started) {
+			if (!speaker_stop_one(&amplifiers[0])) {
+				return false;
+			}
+			if (b->speaker.has_spksw && !speaker_apply_profile_0(true)) {
+				return false;
+			}
+			if (!speaker_start_one(&amplifiers[0])) {
+				return false;
+			}
+		}
+		return hakios_speaker_volume(below, 1);
+	}
+	/* Loudspeaker: restore top amp (0x34) to Music profile + spksw LOW, run both 0x34 and 0x35 */
+	if (earpiece_mode) {
+		if (!speaker_stop_one(&amplifiers[0])) {
+			return false;
+		}
+		if (b->speaker.has_spksw && !speaker_apply_profile_0(false)) {
+			return false;
+		}
+	}
+	if (!speaker_start_one(&amplifiers[0]) || !speaker_start_one(&amplifiers[1])) {
+		return false;
+	}
+	return hakios_speaker_volume(below, 1);
 }
 
 bool
 hakios_speaker_volume(uint32_t below, uint32_t step_ms)
 {
 	uint16_t status;
+	bool any = false;
 
+	if (broken) {
+		return false;
+	}
 	for (unsigned i = 0; i < 2; i++) {
 		struct amplifier *a = &amplifiers[i];
 		uint32_t target = below > VOLUME_LOWEST ? VOLUME_LOWEST : a->volume_at + below;
 
-		if (broken || !a->started) {
-			return false;
+		if (!a->started) {
+			continue;
 		}
+		any = true;
 		if (target > VOLUME_LOWEST) {
 			target = VOLUME_LOWEST;
 		}
 		say("speaker: the amplifier %s: the volume to -%u.%03u dB (Android's level less %u.%03u dB), 6 dB a step every %u ms\n",
 		    a->where, target / 8, target % 8 * 125, (target - a->volume_at) / 8, (target - a->volume_at) % 8 * 125, step_ms);
 	}
-	/* both together, a step every step_ms, the status looked at after every step */
+	if (!any) {
+		return false;
+	}
+	/* started amplifiers together, a step every step_ms, the status looked at after every step */
 	for (;;) {
 		bool moved = false;
 
@@ -1059,6 +1207,9 @@ hakios_speaker_volume(uint32_t below, uint32_t step_ms)
 			struct amplifier *a = &amplifiers[i];
 			uint32_t target = below > VOLUME_LOWEST ? VOLUME_LOWEST : a->volume_at + below, next;
 
+			if (!a->started) {
+				continue;
+			}
 			if (target > VOLUME_LOWEST) {
 				target = VOLUME_LOWEST;
 			}
@@ -1186,31 +1337,12 @@ hakios_speaker_stop(void)
 		return;
 	}
 	for (unsigned i = 0; i < 2; i++) {
-		struct amplifier *a = &amplifiers[i];
-
-		if (!a->started) {
-			continue;
-		}
-		say("speaker: the amplifier %s is stopped as Android's driver stops it\n", a->where);
-		if (!sysctrl(a, SYSCTRL_ULS_HMUTE, true)) {
+		if (!speaker_stop_one(&amplifiers[i])) {
 			return;
 		}
-		while (a->volume < VOLUME_LOWEST) {
-			if (!set_volume(a, (uint16_t)(a->volume + VOLUME_STEP > VOLUME_LOWEST ? VOLUME_LOWEST : a->volume +
-			    VOLUME_STEP))) {
-				return;
-			}
-			wait_ms(1);
-		}
-		if (!sysctrl(a, SYSCTRL_HMUTE, true) || !put(a, AW_I2SCTRL3, (uint16_t)(a->i2sctrl3 & ~I2SCTRL3_TXEN))) {
-			return;
-		}
-		wait_ms(1);
-		if (!sysctrl(a, SYSCTRL_AMPPD, true) || !sysctrl(a, SYSCTRL_PWDN, true)) {
-			return;
-		}
-		a->started = false;
-		say("speaker: THE AMPLIFIER %s IS POWERED DOWN\n", a->where);
+	}
+	if (earpiece_mode && !broken && hakios_board()->speaker.has_spksw) {
+		(void)speaker_apply_profile_0(false);
 	}
 }
 
