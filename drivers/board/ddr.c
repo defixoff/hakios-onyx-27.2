@@ -142,7 +142,7 @@ ddr_slots(void)
 #define DDR_IDLE_DEFAULT        1024            /* idle vote while screen is on and UI/GPU are quiet (ddr_idle=N) */
 #define DDR_SLEEP_DEFAULT       512             /* vote while screen is off (ddr_sleep=N) */
 #define DDR_ADAPT_PERIOD_MS     25              /* active polling interval for adaptive DDR */
-#define DDR_DOWN_TICKS          12              /* 300 ms quiet before stepping DDR down */
+#define DDR_DOWN_TICKS          6               /* 150 ms quiet before stepping DDR down */
 
 static vm_offset_t ddr_rsc;
 static uint32_t ddr_mc0, ddr_sh0, ddr_acv;
@@ -298,7 +298,7 @@ ddr_adapt_thread(__unused void *arg, __unused wait_result_t wr)
 		absolutetime_to_nanoseconds(now - then, &dt_ns);
 		then = now;
 		dt_ms = dt_ns / NSEC_PER_MSEC;
-		if (ddr_cur_vote >= ddr_hi_vote) {
+		if (ddr_cur_vote > idle_vote) {
 			ms_hi += dt_ms;
 		} else if (ddr_cur_vote <= sleep_vote) {
 			ms_sleep += dt_ms;
@@ -312,7 +312,13 @@ ddr_adapt_thread(__unused void *arg, __unused wait_result_t wr)
 			quiet_ticks = DDR_DOWN_TICKS;
 		} else if (hakios_cpufreq_is_moving() || hakios_a8xx_is_busy()) {
 			uint32_t guard = hakios_thermal_guard();
-			want = (guard >= 6 && ddr_hi_vote > 8192) ? 8192u : ddr_hi_vote;
+			if (guard >= 6 && ddr_hi_vote > 6144) {
+				want = 6144u;
+			} else if (guard >= 3 && ddr_hi_vote > 8192) {
+				want = 8192u;
+			} else {
+				want = ddr_hi_vote;
+			}
 			quiet_ticks = 0;
 		} else {
 			if (quiet_ticks < DDR_DOWN_TICKS) {

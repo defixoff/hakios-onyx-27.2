@@ -102,8 +102,8 @@ static bool scmi;                               /* the groups are SCMI performan
 static volatile int32_t hottest = TH_NONE;
 static volatile uint32_t step, most;
 #define TH_GUARD_MOST           9
-static struct th_policy guard_policy = { 750, 670, 950 };
-static uint32_t guard_on = 1;                   /* th_guard=0: off; proactive tier-1 guard (75/67 C, Onyx cool 120 Hz profile) */
+static struct th_policy guard_policy = { 680, 600, 920 };
+static uint32_t guard_on = 1;                   /* th_guard=0: off; proactive tier-1 guard (68/60 C, Onyx cool 120 Hz profile) */
 static volatile uint32_t guard;                 /* 0..TH_GUARD_MOST */
 static uint32_t low_power_steps = 3;            /* low_power_steps=N: minimum holdback steps in Low Power Mode (ios-hyper 3470870) */
 static volatile uint32_t low_power;             /* 1 while iOS's Low Power Mode is on (kern.hakios.low_power) */
@@ -349,11 +349,28 @@ th_thread(__unused void *argument, __unused wait_result_t result)
 		update_skin_warmth(t, period_ms);
 		tell_look(t, which);
 		if (guard_on) {
-			uint32_t gnext = th_next_step(guard, TH_GUARD_MOST, t, &guard_policy);
+			struct th_policy gp = guard_policy;
+			uint32_t gnext;
 
+			if (skin_warm >= 2u) {
+				gp.trip -= 40;
+				gp.clear -= 40;
+			} else if (skin_warm == 1u) {
+				gp.trip -= 20;
+				gp.clear -= 20;
+			}
+			gnext = th_next_step(guard, TH_GUARD_MOST, t, &gp);
+			/* Fast 2-step pull-back above 82 C to quench boot/shader/app spikes */
+			if (t >= 820 && gnext > guard && gnext < TH_GUARD_MOST) {
+				gnext++;
+			}
 			/* Recover 2 steps/s when clearly below clear threshold so guard never sticks */
-			if (gnext < guard && gnext > 0 && t <= guard_policy.clear) {
+			if (gnext < guard && gnext > 0 && t <= gp.clear) {
 				gnext--;
+			}
+			/* Keep Prime parked and turbo trimmed when skin/battery is hot (>=41 C) */
+			if (skin_warm >= 2u && gnext < 3u) {
+				gnext = 3u;
 			}
 			if (silent != 0 && gnext < guard) {
 				gnext = guard;
@@ -375,18 +392,27 @@ th_thread(__unused void *argument, __unused wait_result_t result)
 			 * one failed call
 			 */
 			struct th_policy now = policy;
+			struct th_policy eff;
 			uint32_t next;
 
 			if (now.clear < now.trip && now.trip < now.critical) {
 				in_force = now;
 			}
-			next = th_next_step(step, most, t, &in_force);
-			/* Proactive fast step-down above 88 C so boot/shader spikes never reach 95 C critical */
-			if (t >= 880 && next > step && next < most) {
+			eff = in_force;
+			if (skin_warm >= 2u && eff.clear > 440) {
+				eff.trip -= 40;
+				eff.clear -= 40;
+			} else if (skin_warm == 1u && eff.clear > 420) {
+				eff.trip -= 20;
+				eff.clear -= 20;
+			}
+			next = th_next_step(step, most, t, &eff);
+			/* Proactive fast step-down above 82 C so spikes never reach 90+ C */
+			if (t >= 820 && next > step && next < most) {
 				next++;
 			}
 			/* Recover 2 steps per tick when clearly below clear threshold so UI regains peak clocks quickly */
-			if (next < step && next > 0 && t <= in_force.clear) {
+			if (next < step && next > 0 && t <= eff.clear) {
 				next--;
 			}
 			/*
@@ -406,6 +432,18 @@ th_thread(__unused void *argument, __unused wait_result_t result)
 				held_for_silence = false;
 			}
 			step = next;
+			/* Skin-temperature floor: trim inefficient turbo top-end while phone is warm/hot */
+			if (skin_warm >= 2u) {
+				uint32_t skin_floor = 4u < most ? 4u : most;
+				if (step < skin_floor) {
+					step = skin_floor;
+				}
+			} else if (skin_warm == 1u) {
+				uint32_t skin_floor = 2u < most ? 2u : most;
+				if (step < skin_floor) {
+					step = skin_floor;
+				}
+			}
 			if (low_power != 0) {
 				uint32_t lp_floor = low_power_steps < most ? low_power_steps : most;
 
