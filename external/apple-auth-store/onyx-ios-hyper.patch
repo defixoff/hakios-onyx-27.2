@@ -1,0 +1,855 @@
+diff --git a/anisetted/fpdec.h b/anisetted/fpdec.h
+index 3f4adc5..5ecca0f 100644
+--- a/anisetted/fpdec.h
++++ b/anisetted/fpdec.h
+@@ -41,7 +41,7 @@ extern "C" {
+ 
+ #define RW_FPDEC_DEFAULT_CRED_DIR     "/private/var/db/unixnu-auth/fairplay"
+ #define RW_FPDEC_DEFAULT_APPS_ROOT    "/private/var/containers/Bundle/Application"
+-#define RW_FPDEC_DEFAULT_LDID_PATH    "/usr/lib/libunixnu-ldid.dylib"
++#define RW_FPDEC_DEFAULT_LDID_PATH    "/hakios/bin/ldid"
+ #define RW_FPDEC_DEFAULT_KERNEL_DEV   "/dev/unixnu_fp"
+ 
+ typedef enum {
+diff --git a/anisetted/unixnu_anisetted.mm b/anisetted/unixnu_anisetted.mm
+index f3cc3d0..3cdc532 100644
+--- a/anisetted/unixnu_anisetted.mm
++++ b/anisetted/unixnu_anisetted.mm
+@@ -3323,6 +3323,68 @@ fuxi_enroll_server_thread(void *arg)
+     return NULL;
+ }
+ 
++static bool
++onyx_bootarg_present(const char *needle)
++{
++    char bootargs[2048];
++    bootargs[0] = ' ';
++    size_t len = sizeof(bootargs) - 2u;
++    if (sysctlbyname("kern.bootargs", bootargs + 1, &len, NULL, 0) != 0) return false;
++    bootargs[1u + (len < sizeof(bootargs) - 2u ? len : sizeof(bootargs) - 2u)] = '\0';
++    return strstr(bootargs, needle) != NULL;
++}
++
++static bool
++onyx_authstore_boot_enabled(void)
++{
++    return onyx_bootarg_present(" ios-auth-compat=1") ||
++           onyx_bootarg_present(" ios-store-compat=1");
++}
++
++/* One-time migration from legacy redwood_anisetted (/private/var/hakios_sapd/adi) so an
++ * Apple ID already signed in under PLAY_APPLE keeps its exact ADI/Store/MD identity here.
++ * Uses a dedicated sentinel so an earlier unmigrated boot's fresh state.json is replaced once. */
++static int
++onyx_migrate_legacy_adi(const std::string &dst_dir)
++{
++    const char *src_dir = "/private/var/hakios_sapd/adi";
++    std::string sentinel = dst_dir + "/.migrated_from_redwood";
++    std::string src_meta = std::string(src_dir) + "/state.json";
++    if (access(sentinel.c_str(), F_OK) == 0 || access(src_meta.c_str(), F_OK) != 0) {
++        return 0;
++    }
++    (void)mkdir("/private/var/db/unixnu-auth", 0755);
++    (void)mkdir(dst_dir.c_str(), 0700);
++    (void)chmod(dst_dir.c_str(), 0700);
++    DIR *d = opendir(src_dir);
++    if (d == NULL) return 0;
++    int copied = 0;
++    struct dirent *ent;
++    while ((ent = readdir(d)) != NULL) {
++        const char *name = ent->d_name;
++        if (name[0] == '.' || strchr(name, '/') != NULL) continue;
++        std::string sp = std::string(src_dir) + "/" + name;
++        struct stat st;
++        if (lstat(sp.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > 262144) {
++            continue;
++        }
++        std::vector<uint8_t> buf;
++        if (!read_whole_file(sp, buf, 262144u) || buf.empty()) continue;
++        std::string dp = dst_dir + "/" + name;
++        if (atomic_write_file(dp, buf.data(), buf.size(), 0600)) {
++            copied++;
++        }
++    }
++    closedir(d);
++    if (copied > 0) {
++        const uint8_t ok[2] = { '1', '\n' };
++        (void)atomic_write_file(sentinel, ok, sizeof(ok), 0600);
++        os_log_error(g_log, "unixnu-anisetted: migrated %d legacy ADI files from %{public}s -> %{public}s",
++                     copied, src_dir, dst_dir.c_str());
++    }
++    return copied;
++}
++
+ int
+ main(int argc, char **argv)
+ {
+@@ -3338,6 +3400,7 @@ main(int argc, char **argv)
+     g_log = os_log_create("org.unixnu.anisetted", "daemon");
+ 
+     uint16_t port = FUXI_ANI_DEFAULT_PORT;
++    bool force_start = false;
+     for (int i = 1; i < argc; i++) {
+         if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
+             unsigned long p = strtoul(argv[++i], NULL, 10);
+@@ -3345,10 +3408,17 @@ main(int argc, char **argv)
+         } else if ((strcmp(argv[i], "--state-dir") == 0 || strcmp(argv[i], "--adi-dir") == 0) &&
+                    i + 1 < argc) {
+             g_state.state_dir = argv[++i];
++        } else if (strcmp(argv[i], "--force") == 0) {
++            force_start = true;
+         }
+     }
+ 
++    if (!force_start && !onyx_authstore_boot_enabled()) {
++        return 0;
++    }
++
+     @autoreleasepool {
++        int migrated = onyx_migrate_legacy_adi(g_state.state_dir);
+         pthread_mutex_lock(&g_state.mu);
+         g_state.load_from_disk_locked();
+         pthread_mutex_unlock(&g_state.mu);
+@@ -3356,6 +3426,15 @@ main(int argc, char **argv)
+         if (g_fpdec_watcher.sync_armed_marker() > 0u) {
+             os_log_error(g_log, "unixnu-anisetted: FairPlay decryptor armed (%{public}s, kqueue watcher active)", RW_FPDEC_DEFAULT_CRED_DIR);
+         }
++        if (onyx_bootarg_present(" fb_numbers=1")) {
++            int cfd = open("/dev/console", O_WRONLY | O_APPEND | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
++            if (cfd >= 0) {
++                char msg[96];
++                int n = snprintf(msg, sizeof(msg), "hakios: save: ani: up :%u mig=%d\n", (unsigned)port, migrated);
++                if (n > 0) (void)write(cfd, msg, (size_t)n);
++                close(cfd);
++            }
++        }
+     }
+ 
+     if (fuxi_is_usb_debug_boot()) {
+diff --git a/compat/AppleAuthStoreCompat.mm b/compat/AppleAuthStoreCompat.mm
+index 88456f8..64b0ec6 100644
+--- a/compat/AppleAuthStoreCompat.mm
++++ b/compat/AppleAuthStoreCompat.mm
+@@ -104,6 +104,8 @@ static bool g_needs_kc_compat = false;
+ static bool g_fp_force_probe = false;
+ static volatile int g_itunescloudd_all_done = 0;
+ static volatile int g_fp_guard_only_all_done = 0;
++static bool g_onyx_fb_numbers = false;
++static volatile int g_onyx_buy_seen = 0;
+ 
+ /* BEGIN RW_V54_AUTH_LOGIC */
+ typedef enum {
+@@ -3788,6 +3790,68 @@ rw_log(const char *fmt, ...)
+ 			line[n] = '\0';
+ 		}
+ 	}
++	/* (onyx, fb_numbers=1) mirror concise store/auth progress to on-screen NOTE_SAVES overlay */
++	if (g_onyx_fb_numbers &&
++	    (g_is_appstore || g_is_appstored || g_is_installd || g_is_akd || g_is_accountsd ||
++	     strcmp(g_proc, "amsaccountsd") == 0)) {
++		if (strstr(line, "startPurchase") != NULL ||
++		    strstr(line, "DownloadDispatch") != NULL ||
++		    strstr(line, "plaintext IPA") != NULL ||
++		    strstr(line, "kbsync") != NULL ||
++		    strstr(line, "sapd") != NULL ||
++		    strstr(line, "fpdec") != NULL ||
++		    strstr(line, "buy:") != NULL ||
++		    strstr(line, "buyk:") != NULL ||
++		    strstr(line, "buym:") != NULL ||
++		    strstr(line, "kbimp:") != NULL ||
++		    strstr(line, "dl:") != NULL ||
++		    strstr(line, "inst:") != NULL ||
++		    strstr(line, "mi:") != NULL ||
++		    strstr(line, "instd:") != NULL ||
++		    strstr(line, "pimp:") != NULL ||
++		    strstr(line, "aimp:") != NULL ||
++		    strstr(line, "pre:") != NULL ||
++		    strstr(line, "terr:") != NULL ||
++		    strstr(line, "cap:") != NULL ||
++		    strstr(line, "sub:") != NULL ||
++		    strstr(line, "subd:") != NULL ||
++		    strstr(line, "ppis:") != NULL ||
++		    strstr(line, "dbtx:") != NULL ||
++		    strstr(line, "oerr:") != NULL ||
++		    strstr(line, "oemsg:") != NULL ||
++		    strstr(line, "sess:") != NULL ||
++		    strstr(line, "auth_native") != NULL ||
++		    strstr(line, "fail") != NULL ||
++		    strstr(line, "err=") != NULL) {
++			char clean[256];
++			const char *body = strstr(line, "]: ");
++			body = (body != NULL) ? (body + 3) : line;
++			strlcpy(clean, body, sizeof(clean));
++			for (char *p = clean; (p = strstr(p, "dsid=")) != NULL;) {
++				for (p += 5; *p >= '0' && *p <= '9'; p++) {
++					*p = '*';
++				}
++			}
++			size_t clen = strlen(clean);
++			while (clen > 0 && (clean[clen - 1] == '\n' || clean[clen - 1] == '\r')) {
++				clean[--clen] = '\0';
++			}
++			int sfd = rw_open_retry("/dev/console", O_WRONLY | O_APPEND | O_NOCTTY | O_NONBLOCK | O_CLOEXEC, 0);
++			char out[96];
++			int sn = snprintf(out, sizeof(out), "hakios: save: %.5s: %.35s\n", g_proc, clean);
++			if (sn > 0) {
++				size_t wlen = (size_t)(sn < (int)sizeof(out) ? sn : (int)sizeof(out) - 1);
++				if (sfd >= 0) {
++					(void)write(sfd, out, wlen);
++					close(sfd);
++				} else {
++					(void)write(STDERR_FILENO, out, wlen);
++				}
++			} else if (sfd >= 0) {
++				close(sfd);
++			}
++		}
++	}
+ 	fd = rw_open_retry("/dev/console", O_WRONLY | O_APPEND | O_NOCTTY | O_NONBLOCK | O_CLOEXEC, 0);
+ 	if (fd >= 0) {
+ 		ssize_t wr;
+@@ -4241,6 +4305,9 @@ rw_sapd_sign(NSData *data)
+ 	} else {
+ 		rw_cb_fail(&g_sapd_cb_mu, &g_sapd_cb, 2000LL, 16000LL);
+ 	}
++	if (g_onyx_fb_numbers && status != 200) {
++		rw_log("unixnu_auth[%s]: sapd sign fail http=%ld len=%lu\n", g_proc, status, (unsigned long)body.length);
++	}
+ 	return (status == 200 && body.length > 0) ? body : nil;
+ }
+ 
+@@ -5414,7 +5481,19 @@ hook_asd_start_purchase(id self, SEL _cmd, id purchase, id handler)
+ 	rw_log("unixnu_auth[%s]: ASDPurchaseManager startPurchase item=%lld bundle=%s\n",
+ 	    g_proc, item_id, bundle);
+ 	if (orig_asd_start_purchase != NULL) {
+-		orig_asd_start_purchase(self, _cmd, purchase, handler);
++		if (g_onyx_fb_numbers && handler != nil) {
++			void (^origH)(id, NSError *) = [(void (^)(id, NSError *))handler copy];
++			void (^wrapH)(id, NSError *) = ^(id res, NSError *err) {
++				const char *dom = (err != nil && err.domain.UTF8String != NULL) ? err.domain.UTF8String : "ok";
++				long code = (err != nil) ? (long)err.code : 0L;
++				rw_log("unixnu_auth[%s]: startPurchase done %s:%ld res=%d\n",
++				    g_proc, dom, code, res != nil ? 1 : 0);
++				origH(res, err);
++			};
++			orig_asd_start_purchase(self, _cmd, purchase, wrapH);
++		} else {
++			orig_asd_start_purchase(self, _cmd, purchase, handler);
++		}
+ 	}
+ }
+ 
+@@ -8407,6 +8486,9 @@ rw_kb_import_common(rw_kb_import_fn_t orig_fn, id self, SEL _cmd, id data, NSErr
+ 	if (!rw_store_kb_should_call_orig(can_probe)) {
+ 		if (loopback &&
+ 		    [data isKindOfClass:[NSData class]] && [(NSData *)data length] > 0) {
++			if (g_onyx_fb_numbers) {
++				rw_log("unixnu_auth[%s]: kbimp: ok=1 len=%lu\n", g_proc, (unsigned long)[(NSData *)data length]);
++			}
+ 			if (error != NULL) *error = nil;
+ 			return YES;
+ 		}
+@@ -11851,6 +11933,17 @@ rw_dd_capture_buy_resp_diag(NSData *data, long httpStatus)
+ 	    NULL, NULL, NULL, NULL, NULL, NULL, &d);
+ 	NSString *sum = [NSString stringWithFormat:@"http=%ld,fail=%.16s,songs=%zu,dp=%zu,keys=%.64s",
+ 	    httpStatus, d.fail, d.songs_count, d.dp_len, d.keys];
++	__atomic_store_n(&g_onyx_buy_seen, 1, __ATOMIC_RELEASE);
++	if (g_onyx_fb_numbers) {
++		rw_log("unixnu_auth[appstored]: buy: %ld %.12s st=%ld s=%zu dp=%zu\n",
++		    httpStatus, d.fail, d.plist_status, d.songs_count, d.dp_len);
++		if (d.keys[0] != '\0') {
++			rw_log("unixnu_auth[appstored]: buyk: %.35s\n", d.keys);
++		}
++		if (d.msg[0] != '\0') {
++			rw_log("unixnu_auth[appstored]: buym: %.35s\n", d.msg);
++		}
++	}
+ 	pthread_mutex_lock(&g_dd_cache_mu);
+ 	g_dd_win_buy_resp_summary = sum;
+ 	pthread_mutex_unlock(&g_dd_cache_mu);
+@@ -12770,6 +12863,9 @@ hook_app_install_dl_main(id self, SEL _cmd, id handler)
+ 			}
+ 			NSString *baseStr = rw_anisette_configured_url();
+ 			bool loopback = (baseStr != nil && rw_anisette_is_loopback_url(baseStr.UTF8String));
++			if (g_onyx_fb_numbers) {
++				rw_log("unixnu_auth[appstored]: dl: item=%llu dp=%zu\n", (unsigned long long)itemId, dpLen);
++			}
+ 
+ 			if (rw_dd_should_rewrite_package(g_is_appstored, loopback, dpLen, itemId)) {
+ 				uint64_t evid = rw_obj_to_u64(instProps[@"evid"]);
+@@ -12892,6 +12988,9 @@ hook_app_install_inst_main(id self, SEL _cmd)
+ 			}
+ 			NSString *bundleId = [instProps[@"bundle_id"] isKindOfClass:[NSString class]]
+ 			    ? (NSString *)instProps[@"bundle_id"] : nil;
++			if (g_onyx_fb_numbers) {
++				rw_log("unixnu_auth[appstored]: inst: item=%llu\n", (unsigned long long)itemId);
++			}
+ 			const char *cacheSrc = "none";
+ 			NSData *cachedSinf = rw_dd_sinf_cache_load(itemId, bundleId, &cacheSrc);
+ 			if (cachedSinf != nil && rw_dd_sinf_size_valid(cachedSinf.length)) {
+@@ -12931,6 +13030,177 @@ hook_app_install_inst_main(id self, SEL _cmd)
+ 	}
+ }
+ 
++static void (*orig_onyx_pimp_main)(id, SEL);
++static void (*orig_onyx_aimp_main)(id, SEL, id);
++static void (*orig_onyx_pre_main)(id, SEL, id);
++static void (*orig_onyx_task_fail)(id, SEL, id);
++static BOOL (*orig_onyx_run_sub)(id, SEL, id, NSError *__autoreleasing *);
++static BOOL (*orig_onyx_cap_val)(id, SEL, long, id, id, id, NSError *__autoreleasing *);
++static void (*orig_onyx_db_mod)(id, SEL, id);
++typedef id (*onyx_nserr_init_fn_t)(__attribute__((ns_consumed)) id, SEL, NSString *, NSInteger, NSDictionary *)
++    __attribute__((ns_returns_retained));
++static onyx_nserr_init_fn_t orig_onyx_nserr_init;
++
++static void
++onyx_log_task_exit(const char *tag, id task)
++{
++	NSError *e = nil;
++	SEL esel = sel_registerName("error");
++	if (task != nil && [task respondsToSelector:esel]) {
++		id eo = ((id (*)(id, SEL))objc_msgSend)(task, esel);
++		if ([eo isKindOfClass:[NSError class]]) e = (NSError *)eo;
++	}
++	const char *dom = (e != nil && e.domain.UTF8String != NULL) ? e.domain.UTF8String : "ok";
++	long code = (e != nil) ? (long)e.code : 0L;
++	rw_log("unixnu_auth[appstored]: %s: done %s:%ld\n", tag, dom, code);
++}
++
++static void hook_onyx_pimp_main(id self, SEL _cmd) {
++	rw_log("unixnu_auth[appstored]: pimp: start\n");
++	if (orig_onyx_pimp_main) orig_onyx_pimp_main(self, _cmd);
++	onyx_log_task_exit("pimp", self);
++}
++static void hook_onyx_aimp_main(id self, SEL _cmd, id handler) {
++	rw_log("unixnu_auth[appstored]: aimp: start\n");
++	if (orig_onyx_aimp_main) orig_onyx_aimp_main(self, _cmd, handler);
++}
++static void hook_onyx_pre_main(id self, SEL _cmd, id handler) {
++	rw_log("unixnu_auth[appstored]: pre: start\n");
++	if (orig_onyx_pre_main) orig_onyx_pre_main(self, _cmd, handler);
++}
++static void hook_onyx_task_fail(id self, SEL _cmd, id err) {
++	if (g_onyx_fb_numbers && __atomic_load_n(&g_onyx_buy_seen, __ATOMIC_ACQUIRE) > 0) {
++		const char *cls = self ? object_getClassName(self) : "?";
++		NSError *e = [err isKindOfClass:[NSError class]] ? (NSError *)err : nil;
++		const char *dom = (e && e.domain.UTF8String) ? e.domain.UTF8String : "nil";
++		long code = e ? (long)e.code : 0L;
++		rw_log("unixnu_auth[appstored]: terr: %.14s %.14s:%ld\n", cls, dom, code);
++	}
++	if (orig_onyx_task_fail) orig_onyx_task_fail(self, _cmd, err);
++}
++static BOOL hook_onyx_run_sub(id self, SEL _cmd, id sub, NSError *__autoreleasing *err) {
++	const char *scls = (sub != nil) ? object_getClassName(sub) : NULL;
++	if (scls != NULL && strstr(scls, "PostPurchaseInstallSheetTask") != NULL) {
++		if (err != NULL) *err = nil;
++		if (g_onyx_fb_numbers) {
++			rw_log("unixnu_auth[appstored]: ppis: skip\n");
++		}
++		return YES;
++	}
++	bool trace = g_onyx_fb_numbers && __atomic_load_n(&g_onyx_buy_seen, __ATOMIC_ACQUIRE) > 0 &&
++	    self != nil && strcmp(object_getClassName(self), "PurchaseImportTask") == 0;
++	if (trace) {
++		rw_log("unixnu_auth[appstored]: sub: %.24s\n", scls ? scls : "nil");
++	}
++	NSError *le = nil;
++	BOOL ok = orig_onyx_run_sub ? orig_onyx_run_sub(self, _cmd, sub, &le) : NO;
++	if (err != NULL) *err = le;
++	if (trace) {
++		const char *dom = (le && le.domain.UTF8String) ? le.domain.UTF8String : "ok";
++		rw_log("unixnu_auth[appstored]: subd: %.12s %d %.10s:%ld\n", scls ? scls : "nil", ok ? 1 : 0, dom, le ? (long)le.code : 0L);
++	}
++	return ok;
++}
++static BOOL hook_onyx_cap_val(id self, SEL _cmd, long act, id bid, id caps, id lk, NSError *__autoreleasing *err) {
++	NSError *le = nil;
++	BOOL ok = orig_onyx_cap_val ? orig_onyx_cap_val(self, _cmd, act, bid, caps, lk, &le) : NO;
++	if (err != NULL) *err = le;
++	if (g_onyx_fb_numbers && __atomic_load_n(&g_onyx_buy_seen, __ATOMIC_ACQUIRE) > 0) {
++		const char *dom = (le && le.domain.UTF8String) ? le.domain.UTF8String : "ok";
++		rw_log("unixnu_auth[appstored]: cap: a=%ld ok=%d %.12s:%ld\n", act, ok ? 1 : 0, dom, le ? (long)le.code : 0L);
++	}
++	return ok;
++}
++static void hook_onyx_db_mod(id self, SEL _cmd, id blk) {
++	bool trace = g_onyx_fb_numbers && __atomic_load_n(&g_onyx_buy_seen, __ATOMIC_ACQUIRE) > 0;
++	if (trace) rw_log("unixnu_auth[appstored]: dbtx: in\n");
++	if (orig_onyx_db_mod) orig_onyx_db_mod(self, _cmd, blk);
++	if (trace) rw_log("unixnu_auth[appstored]: dbtx: out\n");
++}
++
++static BOOL (*orig_onyx_csv)(id, SEL, NSError *__autoreleasing *);
++static BOOL
++hook_onyx_csv(id self, SEL _cmd, NSError *__autoreleasing *err)
++{
++	BOOL ok = orig_onyx_csv ? orig_onyx_csv(self, _cmd, err) : NO;
++	if (!ok && g_onyx_fb_numbers) {
++		NSError *ee = (err != NULL && [*err isKindOfClass:[NSError class]]) ? (NSError *)*err : nil;
++		rw_log("unixnu_auth[%s]: mi: csv FAIL %s:%ld\n",
++		    g_proc, ee && ee.domain.UTF8String ? ee.domain.UTF8String : "nil", ee ? (long)ee.code : 0L);
++	}
++	return ok;
++}
++
++static BOOL (*orig_onyx_mi_pv)(id, SEL, NSError *__autoreleasing *);
++static BOOL (*orig_onyx_mi_pi)(id, SEL, NSError *__autoreleasing *);
++static BOOL (*orig_onyx_mi_po)(id, SEL, NSError *__autoreleasing *);
++static BOOL (*orig_onyx_mi_ls)(id, SEL, NSError *__autoreleasing *);
++
++static BOOL
++onyx_mi_phase_wrap(const char *tag, BOOL (*orig)(id, SEL, NSError *__autoreleasing *),
++    id self, SEL _cmd, NSError *__autoreleasing *err)
++{
++	BOOL ph = NO;
++	SEL sph = sel_registerName("isPlaceholderInstall");
++	if (self != nil && [self respondsToSelector:sph]) {
++		ph = ((BOOL (*)(id, SEL))objc_msgSend)(self, sph);
++	}
++	NSError *le = nil;
++	BOOL ok = orig ? orig(self, _cmd, &le) : NO;
++	if (err != NULL) *err = le;
++	if (g_onyx_fb_numbers && (!ph || !ok)) {
++		const char *dom = (le && le.domain.UTF8String) ? le.domain.UTF8String : "ok";
++		rw_log("unixnu_auth[installd]: mi: %s p=%d ok=%d %.12s:%ld\n",
++		    tag, ph ? 1 : 0, ok ? 1 : 0, dom, le ? (long)le.code : 0L);
++	}
++	return ok;
++}
++static BOOL hook_onyx_mi_pv(id s, SEL c, NSError *__autoreleasing *e) { return onyx_mi_phase_wrap("pv", orig_onyx_mi_pv, s, c, e); }
++static BOOL hook_onyx_mi_pi(id s, SEL c, NSError *__autoreleasing *e) { return onyx_mi_phase_wrap("pi", orig_onyx_mi_pi, s, c, e); }
++static BOOL hook_onyx_mi_po(id s, SEL c, NSError *__autoreleasing *e) { return onyx_mi_phase_wrap("po", orig_onyx_mi_po, s, c, e); }
++static BOOL hook_onyx_mi_ls(id s, SEL c, NSError *__autoreleasing *e) { return onyx_mi_phase_wrap("ls", orig_onyx_mi_ls, s, c, e); }
++
++__attribute__((ns_returns_retained))
++static id
++hook_onyx_nserr_init(__attribute__((ns_consumed)) id self, SEL _cmd, NSString *domain, NSInteger code, NSDictionary *info)
++{
++	static _Thread_local int in_err = 0;
++	static long last_sig = 0;
++	id r = orig_onyx_nserr_init ? orig_onyx_nserr_init(self, _cmd, domain, code, info) : nil;
++	if (!in_err && g_onyx_fb_numbers && domain != nil &&
++	    (g_is_installd || __atomic_load_n(&g_onyx_buy_seen, __ATOMIC_ACQUIRE) > 0)) {
++		const char *ds = domain.UTF8String;
++		if (ds != NULL &&
++		    !(strcmp(ds, "AMSCoreErrorDomain") == 0 && (code == 12 || code == 204)) &&
++		    !(strcmp(ds, "AMSErrorDomain") == 0 && code == 204) &&
++		    !(strcmp(ds, "NSOSStatusErrorDomain") == 0 && (code == -10814 || code == -10813)) &&
++		    !(strcmp(ds, "MIInstallerErrorDomain") == 0 && code == 131) &&
++		    !(g_is_installd && strcmp(ds, "NSCocoaErrorDomain") == 0 && code == 260) &&
++		    !(g_is_installd && strcmp(ds, "NSPOSIXErrorDomain") == 0 && code == 2) &&
++		    (strstr(ds, "ASD") != NULL || strstr(ds, "IX") != NULL ||
++		     strstr(ds, "MIInstaller") != NULL || strstr(ds, "MIContainer") != NULL ||
++		     strstr(ds, "MCM") != NULL || strstr(ds, "SZ") != NULL ||
++		     strstr(ds, "AMS") != NULL || strstr(ds, "NSURL") != NULL ||
++		     strstr(ds, "CFNetwork") != NULL || strstr(ds, "POSIX") != NULL ||
++		     strstr(ds, "Cocoa") != NULL || strstr(ds, "OSStatus") != NULL)) {
++			long sig = ((long)code << 16) ^ (long)ds[0] ^ ((long)ds[1] << 8);
++			if (sig != last_sig) {
++				last_sig = sig;
++				in_err = 1;
++				rw_log("unixnu_auth[%s]: oerr: %.24s:%ld\n", g_proc, ds, (long)code);
++				if ([info isKindOfClass:[NSDictionary class]]) {
++					id fn = info[@"FunctionName"] ?: info[@"LegacyErrorString"] ?: info[@"NSLocalizedDescription"];
++					if ([fn isKindOfClass:[NSString class]] && [(NSString *)fn UTF8String] != NULL) {
++						rw_log("unixnu_auth[%s]: oemsg: %.32s\n", g_proc, [(NSString *)fn UTF8String]);
++					}
++				}
++				in_err = 0;
++			}
++		}
++	}
++	return r;
++}
++
+ static void
+ install_appstored_download_hooks(void)
+ {
+@@ -12955,6 +13225,27 @@ install_appstored_download_hooks(void)
+ 			rw_log("unixnu_auth[appstored]: AppInstallInstallTask SINF propagation armed\n");
+ 		}
+ 	}
++	{
++		static bool done_onyx_ppis = false;
++		if (!done_onyx_ppis && objc_getClass("Task") != Nil) {
++			if (rw_hook_method("Task", "runSubTask:returningError:", false, (IMP)hook_onyx_run_sub, (IMP *)&orig_onyx_run_sub)) {
++				done_onyx_ppis = true;
++			}
++		}
++	}
++	if (g_onyx_fb_numbers) {
++		static bool done_onyx_diag = false;
++		if (!done_onyx_diag) {
++			done_onyx_diag = true;
++			rw_hook_method("PurchaseImportTask", "main", false, (IMP)hook_onyx_pimp_main, (IMP *)&orig_onyx_pimp_main);
++			rw_hook_method("AppInstallImportAndPolicyTask", "mainWithCompletionHandler:", false, (IMP)hook_onyx_aimp_main, (IMP *)&orig_onyx_aimp_main);
++			rw_hook_method("AppInstallPreambleTask", "mainWithCompletionHandler:", false, (IMP)hook_onyx_pre_main, (IMP *)&orig_onyx_pre_main);
++			rw_hook_method("Task", "completeWithError:", false, (IMP)hook_onyx_task_fail, (IMP *)&orig_onyx_task_fail);
++			rw_hook_method("_TtC9appstored22AppCapabilitiesService", "validateAction:bundleID:capabilities:logKey:error:", false, (IMP)hook_onyx_cap_val, (IMP *)&orig_onyx_cap_val);
++			rw_hook_method("AppInstallsDatabaseStore", "modifyUsingTransaction:", false, (IMP)hook_onyx_db_mod, (IMP *)&orig_onyx_db_mod);
++			rw_hook_method("NSError", "initWithDomain:code:userInfo:", false, (IMP)hook_onyx_nserr_init, (IMP *)&orig_onyx_nserr_init);
++		}
++	}
+ }
+ 
+ /* ============================================================================
+@@ -14746,20 +15037,53 @@ unixnu_mi_sync_decrypt_bundle(const char *bundle_path)
+ 	(void)unlink(req_path);
+ }
+ 
++static id
++hook_onyx_mi_fp_sinf_info(id self, SEL _cmd, id *err)
++{
++	/* (onyx, ios-hyper) fairplayd never answers here; calling orig (_hZZRqgZwI) hangs installd
++	 * forever at 99% inside MIInstalledInfoGatherer -> finalizeInstallationWithError:.
++	 * Return a clean ICLSinfInfo matching Apple's own non-blocking fast path. */
++	(void)self;
++	(void)_cmd;
++	if (err != NULL) *err = nil;
++	Class cls = objc_getClass("ICLSinfInfo");
++	id info = (cls != Nil) ? [[cls alloc] init] : nil;
++	if (info != nil) {
++		SEL s_miss = sel_registerName("setIsMissingRequiredSINF:");
++		SEL s_mid = sel_registerName("setHasMIDBasedSINF:");
++		if ([info respondsToSelector:s_miss]) {
++			((void (*)(id, SEL, BOOL))objc_msgSend)(info, s_miss, NO);
++		}
++		if ([info respondsToSelector:s_mid]) {
++			((void (*)(id, SEL, BOOL))objc_msgSend)(info, s_mid, NO);
++		}
++	}
++	if (g_onyx_fb_numbers) {
++		rw_log("unixnu_auth[installd]: mi: fpinfo ok=%d\n", info != nil ? 1 : 0);
++	}
++	return info;
++}
++
++typedef BOOL (*onyx_mcm_dp_fn)(id, SEL, int, BOOL, id *);
++static onyx_mcm_dp_fn orig_onyx_mcm_dp;
++static int g_onyx_mi_fpinfo_hooked = 0;
++static int g_onyx_mcm_dp_hooked = 0;
++
+ static BOOL
+-hook_mi_validate_sinf(id self, SEL _cmd, id *err)
++hook_onyx_mcm_set_dp(id self, SEL _cmd, int dp_class, BOOL is_2p3p, id *err)
+ {
+-	BOOL (*orig)(id, SEL, id *) = __atomic_load_n(&orig_mi_validate_sinf, __ATOMIC_ACQUIRE);
++	onyx_mcm_dp_fn orig = __atomic_load_n(&orig_onyx_mcm_dp, __ATOMIC_ACQUIRE);
+ 	if (orig == NULL) return YES;
+ 	id local_err = nil;
+-	BOOL ok = orig(self, _cmd, &local_err);
++	BOOL ok = orig(self, _cmd, dp_class, is_2p3p, &local_err);
+ 	if (ok != NO) {
+ 		if (err != NULL) *err = local_err;
+ 		return ok;
+ 	}
+ 	if ([local_err isKindOfClass:[NSError class]]) {
+ 		NSError *e = (NSError *)local_err;
+-		if ([e.domain isEqualToString:@"MIInstallerErrorDomain"] && (e.code == 120 || e.code == 174)) {
++		if (([e.domain isEqualToString:@"MIContainerManagerErrorDomain"] && e.code == 72) ||
++		    ([e.domain isEqualToString:@"NSPOSIXErrorDomain"] && e.code == ENOTSUP)) {
+ 			if (err != NULL) *err = nil;
+ 			return YES;
+ 		}
+@@ -14768,12 +15092,32 @@ hook_mi_validate_sinf(id self, SEL _cmd, id *err)
+ 	return NO;
+ }
+ 
++static BOOL
++hook_mi_validate_sinf(id self, SEL _cmd, id *err)
++{
++	/* (onyx, ios-hyper) fairplayd never answers here; calling orig (_mm0Euuzhc) hangs installd
++	 * forever at ~75% during performInstallationWithError:. Returning YES directly skips the
++	 * blocking FairPlay IPC with zero side effects (verified in iOS 27 InstalledContentLibrary). */
++	(void)self;
++	(void)_cmd;
++	if (err != NULL) *err = nil;
++	if (g_onyx_fb_numbers) {
++		rw_log("unixnu_auth[installd]: mi: sinf skip ok=1\n");
++	}
++	return YES;
++}
++
+ static BOOL
+ hook_mi_finalize_install(id self, SEL _cmd, id *err)
+ {
+ 	BOOL (*orig)(id, SEL, id *) = __atomic_load_n(&orig_mi_finalize_install, __ATOMIC_ACQUIRE);
+ 	if (orig == NULL) return NO;
+ 	BOOL ok = orig(self, _cmd, err);
++	if (g_onyx_fb_numbers) {
++		NSError *ee = (err != NULL && [*err isKindOfClass:[NSError class]]) ? (NSError *)*err : nil;
++		rw_log("unixnu_auth[installd]: mi: fin ok=%d %s:%ld\n",
++		    ok ? 1 : 0, ee && ee.domain.UTF8String ? ee.domain.UTF8String : "ok", ee ? (long)ee.code : 0L);
++	}
+ 	if (ok == NO || self == nil) return ok;
+ 
+ 	SEL sel_ph = sel_registerName("isPlaceholderInstall");
+@@ -14797,10 +15141,185 @@ hook_mi_finalize_install(id self, SEL _cmd, id *err)
+ 	return YES;
+ }
+ 
++/* ---- Onyx non-APFS (/private/var ramfs) MobileInstallation compat shim (iOS 27 ABI) ---- */
++typedef struct {
++	uint8_t uuid[16];
++	char    fs_type[16];
++	char    mount_point[1024];
++} onyx_mi_volinfo_t;
++
++typedef BOOL (*onyx_mi_volinfo_fn)(id, SEL, onyx_mi_volinfo_t *, id, id *);
++typedef BOOL (*onyx_mi_copy_full_fn)(id, SEL, id, id, BOOL, BOOL, BOOL, id *);
++typedef BOOL (*onyx_mi_copy_fn)(id, SEL, id, id, BOOL, id *);
++typedef BOOL (*onyx_mi_stage_copy_fn)(id, SEL, id, id, id, int, uint32_t, uint32_t, int, BOOL *, id *);
++typedef BOOL (*onyx_mi_stage_url_fn)(id, SEL, id, id, id, int, uint32_t, uint32_t, BOOL *, id *);
++typedef BOOL (*onyx_mi_set_dp_fn)(id, SEL, id, int, id, id *);
++
++static onyx_mi_volinfo_fn    orig_onyx_mi_volinfo;
++static onyx_mi_copy_full_fn  orig_onyx_mi_copy_full;
++static onyx_mi_copy_fn       orig_onyx_mi_copy;
++static onyx_mi_stage_copy_fn orig_onyx_mi_stage_copy;
++static onyx_mi_stage_url_fn  orig_onyx_mi_stage_url;
++static onyx_mi_set_dp_fn     orig_onyx_mi_set_dp;
++
++static int g_onyx_mi_volinfo_hooked = 0;
++static int g_onyx_mi_copy_full_hooked = 0;
++static int g_onyx_mi_copy_hooked = 0;
++static int g_onyx_mi_stage_copy_hooked = 0;
++static int g_onyx_mi_stage_url_hooked = 0;
++static int g_onyx_mi_set_dp_hooked = 0;
++static int g_onyx_mi_apfs_opt_hooked = 0;
++
++static bool
++onyx_mi_is_var_path(const char *p)
++{
++	if (p == NULL || p[0] == '\0') return false;
++	return strcmp(p, "/private/var") == 0 || strncmp(p, "/private/var/", 13u) == 0 ||
++	       strcmp(p, "/var") == 0 || strncmp(p, "/var/", 5u) == 0;
++}
++
++static BOOL
++hook_onyx_mi_volinfo(id self, SEL _cmd, onyx_mi_volinfo_t *info, id url, id *err)
++{
++	onyx_mi_volinfo_fn orig = __atomic_load_n(&orig_onyx_mi_volinfo, __ATOMIC_ACQUIRE);
++	if (orig == NULL) return NO;
++	BOOL ok = orig(self, _cmd, info, url, err);
++	if (ok != NO && info != NULL && onyx_mi_is_var_path(info->mount_point) &&
++	    strcmp(info->fs_type, "apfs") != 0) {
++		strlcpy(info->fs_type, "apfs", sizeof(info->fs_type));
++	}
++	return ok;
++}
++
++static BOOL
++hook_onyx_mi_copy_full(id self, SEL _cmd, id src, id dst, BOOL fail_if_missing,
++    BOOL always_clone, BOOL ignore_errors, id *err)
++{
++	onyx_mi_copy_full_fn orig = __atomic_load_n(&orig_onyx_mi_copy_full, __ATOMIC_ACQUIRE);
++	(void)always_clone;
++	if (orig == NULL) return NO;
++	return orig(self, _cmd, src, dst, fail_if_missing, NO, ignore_errors, err);
++}
++
++static BOOL
++hook_onyx_mi_copy(id self, SEL _cmd, id src, id dst, BOOL always_clone, id *err)
++{
++	onyx_mi_copy_fn orig = __atomic_load_n(&orig_onyx_mi_copy, __ATOMIC_ACQUIRE);
++	(void)always_clone;
++	if (orig == NULL) return NO;
++	return orig(self, _cmd, src, dst, NO, err);
++}
++
++static BOOL
++hook_onyx_mi_stage_copy(id self, SEL _cmd, id url, id item_name, id staging_dir,
++    int staging_mode, uint32_t uid, uint32_t gid, int dp_class, BOOL *has_symlink, id *err)
++{
++	onyx_mi_stage_copy_fn orig = __atomic_load_n(&orig_onyx_mi_stage_copy, __ATOMIC_ACQUIRE);
++	if (orig == NULL) return NO;
++	if (staging_mode == 2) staging_mode = 1;
++	return orig(self, _cmd, url, item_name, staging_dir, staging_mode, uid, gid, dp_class, has_symlink, err);
++}
++
++static BOOL
++hook_onyx_mi_stage_url(id self, SEL _cmd, id url, id item_name, id staging_dir,
++    int staging_mode, uint32_t uid, uint32_t gid, BOOL *has_symlink, id *err)
++{
++	onyx_mi_stage_url_fn orig = __atomic_load_n(&orig_onyx_mi_stage_url, __ATOMIC_ACQUIRE);
++	if (orig == NULL) return NO;
++	if (staging_mode == 2) staging_mode = 1;
++	return orig(self, _cmd, url, item_name, staging_dir, staging_mode, uid, gid, has_symlink, err);
++}
++
++static BOOL
++hook_onyx_mi_set_dp(id self, SEL _cmd, id url, int to_class, id predicate, id *err)
++{
++	onyx_mi_set_dp_fn orig = __atomic_load_n(&orig_onyx_mi_set_dp, __ATOMIC_ACQUIRE);
++	if (orig == NULL) return NO;
++	id local_err = nil;
++	BOOL ok = orig(self, _cmd, url, to_class, predicate, &local_err);
++	if (ok != NO) {
++		if (err != NULL) *err = local_err;
++		return ok;
++	}
++	if (url != nil && [local_err isKindOfClass:[NSError class]]) {
++		NSError *e = (NSError *)local_err;
++		const char *p = NULL;
++		if ([url respondsToSelector:@selector(path)]) {
++			NSString *ps = ((id (*)(id, SEL))objc_msgSend)(url, @selector(path));
++			if ([ps isKindOfClass:[NSString class]]) p = ps.UTF8String;
++		}
++		if (onyx_mi_is_var_path(p) &&
++		    [e.domain isEqualToString:@"NSPOSIXErrorDomain"] && e.code == ENOTSUP) {
++			if (err != NULL) *err = nil;
++			return YES;
++		}
++	}
++	if (err != NULL) *err = local_err;
++	return NO;
++}
++
++static BOOL
++hook_onyx_mi_perform_apfs_clone(id self, SEL _cmd)
++{
++	(void)self;
++	(void)_cmd;
++	return NO;
++}
++
++static void install_installd_fp_hooks(void);
++
++static void
++onyx_mi_image_added(const struct mach_header *mh, intptr_t slide)
++{
++	(void)mh;
++	(void)slide;
++	if (!g_is_installd) return;
++	install_installd_fp_hooks();
++}
++
+ static void
+ install_installd_fp_hooks(void)
+ {
+ 	if (!g_is_installd) return;
++	if (objc_getClass("MIFileManager") != Nil) {
++		if (__atomic_load_n(&g_onyx_mi_volinfo_hooked, __ATOMIC_ACQUIRE) == 0 &&
++		    rw_hook_method("MIFileManager", "copyVolumeInfo:forURL:error:", false,
++		        (IMP)hook_onyx_mi_volinfo, (IMP *)&orig_onyx_mi_volinfo)) {
++			__atomic_store_n(&g_onyx_mi_volinfo_hooked, 1, __ATOMIC_RELEASE);
++		}
++		if (__atomic_load_n(&g_onyx_mi_copy_full_hooked, __ATOMIC_ACQUIRE) == 0 &&
++		    rw_hook_method("MIFileManager", "_copyItemAtURL:toURL:failIfSrcMissing:alwaysClone:ignoreErrors:error:", false,
++		        (IMP)hook_onyx_mi_copy_full, (IMP *)&orig_onyx_mi_copy_full)) {
++			__atomic_store_n(&g_onyx_mi_copy_full_hooked, 1, __ATOMIC_RELEASE);
++		}
++		if (__atomic_load_n(&g_onyx_mi_copy_hooked, __ATOMIC_ACQUIRE) == 0 &&
++		    rw_hook_method("MIFileManager", "copyItemAtURL:toURL:alwaysClone:error:", false,
++		        (IMP)hook_onyx_mi_copy, (IMP *)&orig_onyx_mi_copy)) {
++			__atomic_store_n(&g_onyx_mi_copy_hooked, 1, __ATOMIC_RELEASE);
++		}
++		if (__atomic_load_n(&g_onyx_mi_stage_copy_hooked, __ATOMIC_ACQUIRE) == 0 &&
++		    rw_hook_method("MIFileManager", "_stageURLByCopying:toItemName:inStagingDir:stagingMode:settingUID:gid:dataProtectionClass:hasSymlink:error:", false,
++		        (IMP)hook_onyx_mi_stage_copy, (IMP *)&orig_onyx_mi_stage_copy)) {
++			__atomic_store_n(&g_onyx_mi_stage_copy_hooked, 1, __ATOMIC_RELEASE);
++		}
++		if (__atomic_load_n(&g_onyx_mi_stage_url_hooked, __ATOMIC_ACQUIRE) == 0 &&
++		    rw_hook_method("MIFileManager", "stageURL:toItemName:inStagingDir:stagingMode:settingUID:gid:hasSymlink:error:", false,
++		        (IMP)hook_onyx_mi_stage_url, (IMP *)&orig_onyx_mi_stage_url)) {
++			__atomic_store_n(&g_onyx_mi_stage_url_hooked, 1, __ATOMIC_RELEASE);
++		}
++		if (__atomic_load_n(&g_onyx_mi_set_dp_hooked, __ATOMIC_ACQUIRE) == 0 &&
++		    rw_hook_method("MIFileManager", "setDataProtectionClassOfItemAtURL:toClass:ifPredicate:error:", false,
++		        (IMP)hook_onyx_mi_set_dp, (IMP *)&orig_onyx_mi_set_dp)) {
++			__atomic_store_n(&g_onyx_mi_set_dp_hooked, 1, __ATOMIC_RELEASE);
++		}
++	}
++	if (__atomic_load_n(&g_onyx_mi_apfs_opt_hooked, __ATOMIC_ACQUIRE) == 0 &&
++	    objc_getClass("MIInstallOptions") != Nil) {
++		if (rw_hook_method("MIInstallOptions", "performAPFSClone", false,
++		    (IMP)hook_onyx_mi_perform_apfs_clone, NULL)) {
++			__atomic_store_n(&g_onyx_mi_apfs_opt_hooked, 1, __ATOMIC_RELEASE);
++		}
++	}
+ 	if (__atomic_load_n(&g_mi_validate_sinf_hooked, __ATOMIC_ACQUIRE) == 0 &&
+ 	    objc_getClass("MIExecutableBundle") != Nil) {
+ 		if (rw_hook_method("MIExecutableBundle", "validateSinfWithError:", false,
+@@ -14808,6 +15327,20 @@ install_installd_fp_hooks(void)
+ 			__atomic_store_n(&g_mi_validate_sinf_hooked, 1, __ATOMIC_RELEASE);
+ 		}
+ 	}
++	if (__atomic_load_n(&g_onyx_mi_fpinfo_hooked, __ATOMIC_ACQUIRE) == 0 &&
++	    objc_getClass("MIExecutableBundle") != Nil) {
++		if (rw_hook_method("MIExecutableBundle", "fairPlaySinfInfoWithError:", false,
++		    (IMP)hook_onyx_mi_fp_sinf_info, NULL)) {
++			__atomic_store_n(&g_onyx_mi_fpinfo_hooked, 1, __ATOMIC_RELEASE);
++		}
++	}
++	if (__atomic_load_n(&g_onyx_mcm_dp_hooked, __ATOMIC_ACQUIRE) == 0 &&
++	    objc_getClass("MIMCMContainer") != Nil) {
++		if (rw_hook_method("MIMCMContainer", "setDataProtectionClass:forSecondOrThirdPartyApp:error:", false,
++		    (IMP)hook_onyx_mcm_set_dp, (IMP *)&orig_onyx_mcm_dp)) {
++			__atomic_store_n(&g_onyx_mcm_dp_hooked, 1, __ATOMIC_RELEASE);
++		}
++	}
+ 	if (__atomic_load_n(&g_mi_finalize_hooked, __ATOMIC_ACQUIRE) == 0 &&
+ 	    objc_getClass("MIInstallableBundle") != Nil) {
+ 		if (rw_hook_method("MIInstallableBundle", "finalizeInstallationWithError:", false,
+@@ -14815,6 +15348,23 @@ install_installd_fp_hooks(void)
+ 			__atomic_store_n(&g_mi_finalize_hooked, 1, __ATOMIC_RELEASE);
+ 		}
+ 	}
++	if (g_onyx_fb_numbers) {
++		static bool done_instd_diag = false;
++		if (!done_instd_diag) {
++			done_instd_diag = true;
++			rw_log("unixnu_auth[%s]: instd: up v=%d s=%d csv=%d\n",
++			    g_proc,
++			    __atomic_load_n(&g_onyx_mi_volinfo_hooked, __ATOMIC_ACQUIRE),
++			    __atomic_load_n(&g_onyx_mi_stage_url_hooked, __ATOMIC_ACQUIRE),
++			    objc_getClass("MICodeSigningVerifier") != Nil ? 1 : 0);
++			rw_hook_method("MICodeSigningVerifier", "performValidationWithError:", false, (IMP)hook_onyx_csv, (IMP *)&orig_onyx_csv);
++			rw_hook_method("MIInstallableBundle", "performVerificationWithError:", false, (IMP)hook_onyx_mi_pv, (IMP *)&orig_onyx_mi_pv);
++			rw_hook_method("MIInstallableBundle", "performInstallationWithError:", false, (IMP)hook_onyx_mi_pi, (IMP *)&orig_onyx_mi_pi);
++			rw_hook_method("MIInstallableBundle", "postFlightInstallationWithError:", false, (IMP)hook_onyx_mi_po, (IMP *)&orig_onyx_mi_po);
++			rw_hook_method("MIInstallableBundle", "performLaunchServicesRegistrationWithError:", false, (IMP)hook_onyx_mi_ls, (IMP *)&orig_onyx_mi_ls);
++			rw_hook_method("NSError", "initWithDomain:code:userInfo:", false, (IMP)hook_onyx_nserr_init, (IMP *)&orig_onyx_nserr_init);
++		}
++	}
+ }
+ 
+ /* ============================================================================
+@@ -15213,6 +15763,15 @@ unixnu_apple_auth_store_init(void)
+ 	if (pn != NULL && *pn != '\0') {
+ 		strlcpy(g_proc, pn, sizeof(g_proc));
+ 	}
++	{
++		char bargs[2048];
++		bargs[0] = ' ';
++		size_t blen = sizeof(bargs) - 2u;
++		if (sysctlbyname("kern.bootargs", bargs + 1, &blen, NULL, 0) == 0) {
++			bargs[1u + (blen < sizeof(bargs) - 2u ? blen : sizeof(bargs) - 2u)] = '\0';
++			g_onyx_fb_numbers = (strstr(bargs, " fb_numbers=1") != NULL);
++		}
++	}
+ 	g_store_verbose = rw_store_verbose_enabled(getenv("RW_STORE_VERBOSE"));
+ 	g_fp_force_probe = rw_store_force_fp_probe_enabled(getenv("RW_FAIRPLAYD_FORCE_PROBE"));
+ 	rw_store_boot_summary_init(&g_boot_summary);
+@@ -15231,7 +15790,9 @@ unixnu_apple_auth_store_init(void)
+ 	g_is_fp_guard_only = rw_proc_is_fp_guard_only(g_proc);
+ 	g_is_akd = (strcmp(g_proc, "akd") == 0);
+ 	g_is_mad = (strcmp(g_proc, "mobileactivationd") == 0);
+-	g_is_installd = (strcmp(g_proc, "installd") == 0 || strcmp(g_proc, "installcoordinationd") == 0);
++	g_is_installd = (strcmp(g_proc, "installd") == 0 ||
++	                 strcmp(g_proc, "installcoordinationd") == 0 ||
++	                 strcmp(g_proc, "com.apple.MobileInstallationHelperService") == 0);
+ 	g_is_cdpd = (strcmp(g_proc, "cdpd") == 0);
+ 	g_is_cloudd = rw_proc_is_cloudd_only(g_proc);
+ 	g_is_icloud_kc_only = rw_proc_is_icloud_kc_only(g_proc);
+@@ -15256,6 +15817,10 @@ unixnu_apple_auth_store_init(void)
+ 	if (g_is_installd) {
+ 		install_store_compat_mg_hooks();
+ 		install_installd_fp_hooks();
++		if (__atomic_load_n(&g_onyx_mi_volinfo_hooked, __ATOMIC_ACQUIRE) == 0 ||
++		    __atomic_load_n(&g_onyx_mi_apfs_opt_hooked, __ATOMIC_ACQUIRE) == 0) {
++			_dyld_register_func_for_add_image(onyx_mi_image_added);
++		}
+ 		return;
+ 	}
+ 	if (g_is_cdpd) {

@@ -1,0 +1,94 @@
+/dts-v1/;
+
+// Qualcomm Snapdragon 8s Gen 4 (SM8735) for Xiaomi Redmi Turbo 4 Pro (onyx).
+// Verified against onyx-live.dts and the working Darwin 22.5 (iOS 16.5) bring-up in metroid-kern.
+/ {
+	name = "sm8735";
+	description = "Qualcomm Snapdragon 8s Gen 4 (SM8735)";
+
+	clocks {
+		gcc = <0x00100000>;
+		gcc-disp-ahb-cbcr = <0>;        // DPU clocks left on by SM8735 ABL
+		dispcc = <0x0af00000>;
+		dispcc-mdss-gdscr = <0>;
+		dispcc-mdss-ahb-cbcr = <0>;
+	};
+
+	display {
+		dsi0 = <0x0ae94000>;
+		intf1 = <0x0ae36000>;
+		scanout-pipe = <0x0ae05000>;    // DPU v10 VIG0 (0x0ae00000 + 0x5000)
+		scanout-flush-bit = <0>;
+		ctl0 = <0x0ae16000>;            // DPU v10 CTL0 (0x0ae00000 + 0x16000)
+	};
+
+	pins {
+		tlmm = <0x0f100000>;            // main SoC TLMM (GPIO 0 at 0x0f100000, stride 0x1000)
+	};
+
+	spmi {
+		core = <0x0c400000>;            // PMIC arbiter v7 core
+		cnfg = <0x0c42d000>;            // PMIC arbiter v7 bus 0 cnfg
+		observer = <0x0c440000>;        // PMIC arbiter v7 observer (reads)
+		channels = <0x0c500000>;        // PMIC arbiter v7 channels (writes)
+		ee = <0>;
+		bus = <0>;
+	};
+
+	smmu {
+		apps = <0x15000000>;
+		audio-stream = <0x1001 0x80>;
+		wifi-stream = <0x1400 0x1>;
+		camera-stream = <0x1c00 0x0>;
+	};
+
+	ipc {
+		aoss = <0x0c300000>;
+		ipcc = <0x00406000>;
+		smem = <0x81d00000>;
+		smem-size = <0x200000>;
+		smem-lock = <0x01f43000>;
+	};
+
+	rpmh {
+		cmd-db = <0x81c60000>;          // aop_cmd_db_region@81c60000
+		cmd-db-size = <0x20000>;
+		rsc = <0x17a20000>;             // apps_rsc drv-2
+		tcs-offset = <0xd00>;
+	};
+
+	adreno {
+		gpu = <0x03d00000>;             // qcom,kgsl-3d0@3d00000 (Adreno 825, gen8_6_0)
+		gmu = <0x03d37000>;             // qcom,gmu@3d37000
+		gpucc = <0x03d90000>;           // clock-controller@3d90000
+		cx-misc = <0x03d9e000>;         // cx-misc
+		rscc = <0x03d50000>;            // rscc
+		smmu = <0x03da0000>;            // kgsl-smmu@3da0000
+		pdc = <0x03d40000>;             // gmu_ao_blk_dec0
+		qfprom = <0x221c8000>;          // qfprom@221c8000
+	};
+
+	thermal {
+		tsens = <0x0c228000 0x0c229000 0x0c22a000 0x0c22b000>;
+	};
+
+	cpufreq {
+		epss = <0x17d91000>;            // SM8735 4-domain EPSS (cpu0-1, cpu5-6, cpu7, cpu2-4)
+		epss-domain-size = <0x1000>;
+		domain-cores = <2 2 1 3>;
+	};
+
+	platform {
+		io-base = <0x00400000>;
+		io-size = <0x3fc00000>;
+		psci = "smc";
+		gic-dist = <0x17100000>;
+		gic-redist = <0x17180000>;
+		gic-redist-size = <0x00200000>;
+		gic-redist-stride = <0x00040000>;
+		ufs = <0x01d84000>;
+		cores = <8>;
+		core-shift = <8>;
+		small-cores = <0x03>;
+	};
+};

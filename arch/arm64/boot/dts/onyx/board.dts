@@ -1,0 +1,146 @@
+/dts-v1/;
+
+// Xiaomi Redmi Turbo 4 Pro / POCO F7 (onyx, SM8735).
+// Ported from the working Darwin 22.5 (iOS 16.5) bring-up in metroid-kern.
+/ {
+	name = "onyx";                          // /chosen/darwin-board
+	description = "Xiaomi Redmi Turbo 4 Pro";
+	soc = "sm8735";
+
+	// Core system, display scan/flip, buttons, touch (NT38771), GPU (Adreno 825), battery (BQ27Z561), torch (PMXR2230), ADSP, speakers (AW88261), haptic (AW86927), camera (SM8735), Wi-Fi 7 & Bluetooth (WCN7750)
+	features = "cpufreq-epss", "ddr-rpmh", "display-scan", "buttons-pmic", "touch-nt38771", "gpu-a8xx", "battery-bq27z561", "torch-pm8350c", "adsp", "speaker-aw88261", "haptic-aw86927", "camera-sm8735", "wifi-wcn6750", "bluetooth-wcn-uart";
+
+	// Thermal throttling floors (MHz) for the 4 SM8735 EPSS domains (cpu0-1, cpu5-6, cpu7, cpu2-4)
+	thermal {
+		floor-mhz = <1000 1100 1100 1100>;
+	};
+
+	// Panel: qcom,mdss_dsi_o10u_42_02_0a_dsc_vid (1280x2772 @ 120 Hz AMOLED)
+	backlight {
+		type = "dcs";
+		panel-mode = "video";
+		min = <15>;
+		max = <0x3fff>;
+		restore = <1228>;
+		bytes = <2>;
+		byte-order = "msb-first";
+	};
+
+	// PMIC arbiter v7 buttons: Power (KPDPWR_N), Vol- (RESIN_N), Vol+ (PMXR2230 GPIO6)
+	buttons {
+		pon = <0x013>;
+		pon-name = "the PMK8550's power-on block";
+		volume-up = <0x18d>;
+		volume-up-name = "GPIO6 of the PMXR2230";
+	};
+
+	rtc {
+		peripheral = <0x061>;
+		name = "the PMK8550's RTC";
+	};
+
+	// TI BQ27Z561 hardware fuel gauge over TLMM bitbang I2C (qupv3_se11: SDA=gpio36, SCL=gpio37)
+	battery-bq {
+		sda = <36>;
+		scl = <37>;
+		address = <0x55>;
+		design-mah = <7550>;
+	};
+
+	// PMXR2230 (SPMI slave 1) flash LED @ 0xee00 and temp alarm @ 0x0a00
+	torch {
+		flash = <0x1ee>;
+		alarm = <0x10a>;
+	};
+
+	// Awinic AW86927 LRA haptic driver @ 0x5a on qupv3_se5_i2c (gpio12/13), reset gpio38, irq gpio135
+	haptic {
+		sda = <12>;
+		scl = <13>;
+		reset = <38>;
+		interrupt = <135>;
+		f0-calibration = <0x0d>;
+	};
+
+	// SM8735 ADSP (remoteproc-adsp@03000000): two-part PAS (adsp_dtb PAS 0x24 + adsp PAS 1)
+	adsp {
+		firmware = "fw";
+		memory = <0x9a300000>;
+		memory-size = <0x04080000>;
+		dtb-memory = <0x99d80000>;
+		dtb-memory-size = <0x00080000>;
+	};
+
+	// Dual Awinic AW88261 smart PA amplifiers (chip ID 0x2113) on i2c-15 (gpio44/45) + LPASS LPI I2S1 (Quinary MI2S, gpio6..9 func2)
+	speaker {
+		sda = <44>;
+		scl = <45>;
+		addresses = <0x34 0x35>;
+		interrupts = <127 129>;
+		resets = <124 128>;
+		spksw = <183>;
+		sound-pins = <6 7 8 9>;
+		sound-function = <2>;
+		lpi-pins;
+		tdm = <4>;
+	};
+
+	// Qualcomm WCN7750 (Orion) Bluetooth over QUPv3 wrapper 2 SE6 UART (0x898000)
+	bluetooth {
+		serial-engine = <0x00898000>;
+		wrapper = <0x008c0000>;
+		clocks = <0x23158 0x2315c 0x1e76c>;
+		clock-source = <0x1e77c>;
+		vote-register = <0x52010>;
+		votes = <3 0 2 1 10>;
+		uart-pins = <40 41 42 43>;
+		uart-function = <1>;
+		uart-pulls = <1 0 3 3>;
+		uart-egpio;
+		enable-ppid = <0x68b>;
+		wlan-en = <35>;
+		sw-ctrl = <80>;
+		supplies = "ldog3", "smpb3", "ldok6", "smpb1", "smpb2", "smpg1";
+		supply-mv = <1800 952 1776 1900 1330 2200>;
+		rf-clock = "rfclka1";
+		firmware = "fw";
+		rampatch = "ornbtfw10.tlv";
+		nvm = "ornnv10.p00";
+	};
+
+	// Qualcomm WCN7750 (peach) over WPSS (0x97000000, 25 MiB)
+	wifi {
+		radio-model = <0>;
+		early-pool-mb = <48>;
+		dsp-memory = <0x97000000>;
+		dsp-memory-size = <0x01900000>;
+		pins = <35 80 32>;
+		supplies = "ldog2", "ldog3", "smpb3";
+		board-data = "board.bin";
+		regdb = "regdb.bin";
+	};
+
+	screen {
+		statusbar-leading-shift = <0>;  // center punch-hole camera
+		flip-region = <0x02b00000>;     // cont_splash_region at 0xfc800000 (43 MiB)
+	};
+
+	loader {
+		fb-base = <0xfc800000>;         // cont_splash_region framebuffer base
+	};
+
+	// Dual-boot darwin partition on UFS LUN 0 (70.002 GiB, sda35, LBA 45691392..64041978)
+	storage {
+		type-guid = "7c3457ef-0000-11aa-aa11-00306543ecac";
+		unique-guid = "c67aee34-5369-4a56-82fa-a6450b4eaa03";
+		first-lba = <45691392>;
+		last-lba = <64041978>;
+		write-first = <2042368>;
+	};
+
+	boot {
+		fastboot-product = "onyx";
+		cpus = <4>;
+		bootargs = "cpufreq=1", "ddr=2", "buttons=1", "touchscreen=1", "gpu=1", "adreno_speed=11", "gpu_keep=2", "gpu_recover=1", "metal=1", "metal_m2v=1", "backlight=1";
+	};
+};

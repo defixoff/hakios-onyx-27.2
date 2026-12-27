@@ -1,0 +1,394 @@
+diff --git a/userland/inject_store26.m b/userland/inject_store26.m
+index 659b5ca..4f28763 100644
+--- a/userland/inject_store26.m
++++ b/userland/inject_store26.m
+@@ -3783,6 +3783,12 @@ rw_log(const char *fmt, ...)
+ 			line[n] = '\0';
+ 		}
+ 	}
++	/* (ios-hyper) an account's number is nobody's business in a log that is photographed */
++	for (char *p = line; (p = strstr(p, "dsid=")) != NULL;) {
++		for (p += 5; *p >= '0' && *p <= '9'; p++) {
++			*p = '*';
++		}
++	}
+ 	fd = rw_open_retry("/dev/console", O_WRONLY | O_APPEND | O_NOCTTY | O_NONBLOCK | O_CLOEXEC, 0);
+ 	if (fd >= 0) {
+ 		ssize_t wr;
+@@ -7067,7 +7073,7 @@ hook_nat_fetch(id self, SEL _cmd, BOOL prov, void (^completion)(id, NSError *))
+ 				id riObj = hdrs[@"X-Apple-I-MD-RINFO"];
+ 				const char *ris = ([riObj isKindOfClass:[NSString class]] && [(NSString *)riObj UTF8String] != NULL)
+ 				    ? [(NSString *)riObj UTF8String] : "none";
+-				rw_log("redwood_store[%s]: AKNativeAnisetteService relay OK (rinfo=%s)\n",
++				rw_log("hakios: save: apple: %s: identity given (%s)\n",
+ 				    g_proc, ris);
+ 				cb(akd, nil);
+ 				return;
+@@ -8573,6 +8579,22 @@ rw_gsa_diag_write_line(const char *line, size_t wlen)
+ 	if (line == NULL || wlen == 0u) {
+ 		return;
+ 	}
++	/* (ios-hyper) and on the screen's log, 34 characters a line there: a request's path, its answer's numbers, no more.
++	 * rw_gsa_diag_append's lines ("path=") say theirs themselves */
++	if (wlen < 300u && memmem(line, wlen, " path=", 6) == NULL) {
++		const char *p = line, *e = line + wlen;
++		const char *close_br = line[0] == '[' ? memchr(line, ']', wlen) : NULL;
++
++		if (close_br != NULL && close_br + 2 < e) {
++			p = close_br + 2;
++		}
++		while (e > p && e[-1] == '\n') {
++			e--;
++		}
++		for (; p < e; p += 34) {
++			rw_log("hakios: save: apple: %.*s\n", (int)(e - p < 34 ? e - p : 34), p);
++		}
++	}
+ 	pthread_mutex_lock(&g_gsa_diag_mu);
+ 	int fd = rw_open_retry(RW_AKD_GSA_DIAG_LOG_PATH,
+ 	    O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0644);
+@@ -8599,6 +8621,13 @@ rw_gsa_diag_append(const char *hook_name, const char *url_cstr, const char *op_c
+ 	}
+ 	char spath[104];
+ 	rw_gsa_format_safe_path(url_cstr, spath, sizeof(spath));
++	/* (ios-hyper) the password's own steps on the screen: the path's last part, the step, whose identity it carries */
++	if (hook_name != NULL && (strcmp(hook_name, "AIASSession") == 0 || strcmp(hook_name, "ak_addAttest") == 0)) {
++		const char *tail = strrchr(spath, '/');
++
++		rw_log("hakios: save: apple: ask %.18s %s c%d i%d\n", tail != NULL ? tail + 1 : spath,
++		    rw_gsa_safe_op_name(op_cstr), has_cpd, aligned);
++	}
+ 	char line[256];
+ 	int n = snprintf(line, sizeof(line), "[%s] %s path=%s op=%s cpd=%d aligned=%d\n",
+ 	    g_proc, hook_name != NULL ? hook_name : "gsa",
+@@ -14643,15 +14672,62 @@ rw_load_storefront(void)
+ 	g_storefront = (parsed != nil && parsed.length > 0) ? parsed : @DEFAULT_STOREFRONT;
+ }
+ 
++/* (ios-hyper) boot-arg apple_id=1: without it this library does nothing at all */
++static bool
++ih_apple_id_on(void)
++{
++	char args[2048] = " ";
++	size_t n = sizeof(args) - 2;
++
++	return sysctlbyname("kern.bootargs", args + 1, &n, NULL, 0) == 0 && strstr(args, " apple_id=1") != NULL;
++}
++
++/* (ios-hyper) an account error's domain and number on the screen's log, each once in a row: nothing of its text */
++static id (*ih_error_orig)(id, SEL, NSString *, NSInteger, NSDictionary *);
++static id
++ih_error(id self, SEL _cmd, NSString *domain, NSInteger code, NSDictionary *info)
++{
++	static _Thread_local bool inside;
++	static _Atomic long last;
++
++	if (!inside && domain != nil) {
++		char name[64] = "";
++
++		inside = true;
++		if (CFStringGetCString((__bridge CFStringRef)domain, name, sizeof(name), kCFStringEncodingUTF8) &&
++		    (strncmp(name, "AK", 2) == 0 || strncmp(name, "AA", 2) == 0 || strncmp(name, "com.apple.AppleAccount", 22) == 0) &&
++		    __atomic_exchange_n((long *)&last, (long)code, __ATOMIC_RELAXED) != (long)code) {
++			/* "AKAuthenticationServerError" is "ServerError" here: the number has to fit on the screen's line */
++			const char *shown = strncmp(name, "AKAuthentication", 16) == 0 ? name + 16 : strncmp(name, "com.apple.", 10) == 0 ? name + 10 : name;
++
++			rw_log("hakios: save: apple: %ld %.4s %.24s\n", (long)code, g_proc, shown);
++		}
++		inside = false;
++	}
++	return ih_error_orig(self, _cmd, domain, code, info);
++}
++
+ __attribute__((constructor))
+ static void
+ redwood_store26_init(void)
+ {
+ 	char hooks_buf[256];
+ 	const char *pn = getprogname();
++	if (!ih_apple_id_on()) {
++		return;
++	}
+ 	if (pn != NULL && *pn != '\0') {
+ 		strlcpy(g_proc, pn, sizeof(g_proc));
+ 	}
++	if (strcmp(g_proc, "akd") == 0 || strcmp(g_proc, "accountsd") == 0 || strcmp(g_proc, "appleaccountd") == 0 ||
++	    strcmp(g_proc, "Preferences") == 0) {
++		Method m = class_getInstanceMethod([NSError class], @selector(initWithDomain:code:userInfo:));
++
++		if (m != NULL) {
++			ih_error_orig = (id (*)(id, SEL, NSString *, NSInteger, NSDictionary *))method_getImplementation(m);
++			method_setImplementation(m, (IMP)ih_error);
++		}
++	}
+ 	g_store_verbose = rw_store_verbose_enabled(getenv("RW_STORE_VERBOSE"));
+ 	g_fp_force_probe = rw_store_force_fp_probe_enabled(getenv("RW_FAIRPLAYD_FORCE_PROBE"));
+ 	rw_store_boot_summary_init(&g_boot_summary);
+diff --git a/userland/redwood_anisetted.mm b/userland/redwood_anisetted.mm
+index 9ecd705..a2b4261 100644
+--- a/userland/redwood_anisetted.mm
++++ b/userland/redwood_anisetted.mm
+@@ -44,6 +44,7 @@
+ #include <string.h>
+ #include <sys/socket.h>
+ #include <sys/stat.h>
++#include <sys/sysctl.h>
+ #include <sys/time.h>
+ #include <sys/wait.h>
+ #include <time.h>
+@@ -1251,6 +1252,10 @@ st_write(SSLConnectionRef conn, const void *data, size_t *len)
+ 	return noErr;
+ }
+ 
++/* (ios-hyper) one line for the screen's log (below), and one for a step that failed: its name and numbers alone */
++static void ih_tell(const char *what);
++#define IH_FAILED(...) do { char ih_w[120]; snprintf(ih_w, sizeof(ih_w), __VA_ARGS__); ih_tell(ih_w); } while (0)
++
+ static NSData *
+ https_apple_ipv4(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSData *body, long *statusOut)
+ {
+@@ -1321,6 +1326,7 @@ https_apple_ipv4(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSData
+ 			OSStatus hs = SSLHandshake(cand_ssl);
+ 			if (hs != noErr) {
+ 				fprintf(stderr, "[redwood_anisetted] TLS handshake %s (%s) err=%d\n", host.UTF8String, ipbuf, (int)hs);
++				IH_FAILED("TLS to %s: %d", host.UTF8String, (int)hs);
+ 				CFRelease(cand_ssl);
+ 				close(fd);
+ 				fd = -1;
+@@ -1333,6 +1339,7 @@ https_apple_ipv4(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSData
+ 	}
+ 	if (fd < 0 || ssl == NULL) {
+ 		fprintf(stderr, "[redwood_anisetted] connect/TLS failed for %s (%zu candidates)\n", host.UTF8String, ips.size());
++		IH_FAILED("no connection to %s (%zu addresses)", host.UTF8String, ips.size());
+ 		return nil;
+ 	}
+ 
+@@ -1559,6 +1566,7 @@ struct AnisetteState {
+ 		if (st != 200 || !bagData.length) {
+ 			int64_t dms = rw_ani_backoff_on_failure(&gsa_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
+ 			fprintf(stderr, "[redwood_anisetted] lookup failed http=%ld (backoff=%lldms)\n", st, (long long)dms);
++			IH_FAILED("identity: lookup failed http=%ld", st);
+ 			return false;
+ 		}
+ 		NSDictionary *bagPl = [NSPropertyListSerialization propertyListWithData:bagData options:0 format:NULL error:nil];
+@@ -1569,6 +1577,7 @@ struct AnisetteState {
+ 		    ![endUrl isKindOfClass:[NSString class]] || !endUrl.length) {
+ 			(void)rw_ani_backoff_on_failure(&gsa_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
+ 			fprintf(stderr, "[redwood_anisetted] lookup missing provisioning URLs\n");
++			ih_tell("identity: lookup missing provisioning URLs");
+ 			return false;
+ 		}
+ 
+@@ -1580,6 +1589,7 @@ struct AnisetteState {
+ 		if (st != 200 || !spimResp.length) {
+ 			(void)rw_ani_backoff_on_failure(&gsa_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
+ 			fprintf(stderr, "[redwood_anisetted] midStartProvisioning failed http=%ld\n", st);
++			IH_FAILED("identity: start refused http=%ld", st);
+ 			return false;
+ 		}
+ 		NSDictionary *spimPl = [NSPropertyListSerialization propertyListWithData:spimResp options:0 format:NULL error:nil];
+@@ -1589,6 +1599,7 @@ struct AnisetteState {
+ 		if (!spim.length) {
+ 			(void)rw_ani_backoff_on_failure(&gsa_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
+ 			fprintf(stderr, "[redwood_anisetted] missing spim\n");
++			ih_tell("identity: missing spim");
+ 			return false;
+ 		}
+ 
+@@ -1608,6 +1619,7 @@ struct AnisetteState {
+ 			if (st != 200 || !endResp.length) {
+ 				(void)rw_ani_backoff_on_failure(&gsa_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
+ 				fprintf(stderr, "[redwood_anisetted] midFinishProvisioning failed http=%ld\n", st);
++				IH_FAILED("identity: finish refused http=%ld", st);
+ 				return false;
+ 			}
+ 			NSDictionary *endPl = [NSPropertyListSerialization propertyListWithData:endResp options:0 format:NULL error:nil];
+@@ -1620,6 +1632,7 @@ struct AnisetteState {
+ 			if (!ptm.length || tk.length != 16) {
+ 				(void)rw_ani_backoff_on_failure(&gsa_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
+ 				fprintf(stderr, "[redwood_anisetted] invalid ptm/tk\n");
++				ih_tell("identity: invalid ptm/tk");
+ 				return false;
+ 			}
+ 
+@@ -1643,6 +1656,7 @@ struct AnisetteState {
+ 		} catch (const std::exception &e) {
+ 			(void)rw_ani_backoff_on_failure(&gsa_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
+ 			fprintf(stderr, "[redwood_anisetted] provision exception: %s\n", e.what());
++			ih_tell("identity: the answer was not understood");
+ 			return false;
+ 		}
+ 	}
+@@ -2778,7 +2792,30 @@ struct FairPlayAutoDecrypt {
+ #endif
+ };
+ 
+-static FairPlayAutoDecrypt g_fpdec;
++
++/* (ios-hyper) boot-arg apple_id=1: without it nothing here listens */
++static bool
++ih_apple_id_on(void)
++{
++	char args[2048] = " ";
++	size_t n = sizeof(args) - 2;
++
++	return sysctlbyname("kern.bootargs", args + 1, &n, NULL, 0) == 0 && strstr(args, " apple_id=1") != NULL;
++}
++
++/* (ios-hyper) one line for the screen's log */
++static void
++ih_tell(const char *what)
++{
++	char line[160];
++	int fd = open("/dev/console", O_WRONLY | O_APPEND | O_NOCTTY | O_CLOEXEC);
++	int n = snprintf(line, sizeof(line), "hakios: save: apple: %s\n", what);
++
++	if (fd >= 0) {
++		(void)write(fd, line, (size_t)n);
++		close(fd);
++	}
++}
+ 
+ static void
+ send_all(int fd, const void *buf, size_t len)
+@@ -3002,45 +3039,6 @@ handle_client(int cfd)
+ 			close(cfd);
+ 			return;
+ 		}
+-		if (path_is_endpoint(path, "/v1/fairplay/status")) {
+-			if (strcmp(method, "GET") != 0) {
+-				send_http_json(cfd, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}");
+-				close(cfd);
+-				return;
+-			}
+-			send_http_json(cfd, 200, "OK", g_fpdec.build_status_json());
+-			close(cfd);
+-			return;
+-		}
+-		if (path_is_endpoint(path, "/v1/fairplay/scan")) {
+-			if (strcmp(method, "POST") != 0) {
+-				send_http_json(cfd, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}");
+-				close(cfd);
+-				return;
+-			}
+-			send_http_json(cfd, 200, "OK", g_fpdec.run_scan_sync("http"));
+-			close(cfd);
+-			return;
+-		}
+-		if (path_is_endpoint(path, "/v1/fairplay/decrypt")) {
+-			if (strcmp(method, "POST") != 0) {
+-				send_http_json(cfd, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}");
+-				close(cfd);
+-				return;
+-			}
+-			std::string bun_req((const char *)req_body.data(), req_body.size());
+-			char norm[1024];
+-			if (!rw_fpdec_normalize_bundle_path(g_fpdec.apps_root.c_str(), bun_req.c_str(), norm, sizeof(norm))) {
+-				send_http_json(cfd, 400, "Bad Request", "{\"error\":\"invalid_bundle_path\"}");
+-				close(cfd);
+-				return;
+-			}
+-			struct timeval stv = { 10, 0 };
+-			(void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
+-			send_http_json(cfd, 200, "OK", g_fpdec.run_bundle_sync("installd_http", std::string(norm)));
+-			close(cfd);
+-			return;
+-		}
+ 		if (strcmp(path, "/shutdown") == 0) {
+ 			/* Security gate: only honor loopback /shutdown after anisette_url.txt has been removed */
+ 			if (g_state.state_dir == RW_ANI_DEFAULT_STATE_DIR &&
+@@ -3053,24 +3051,6 @@ handle_client(int cfd)
+ 			close(cfd);
+ 			return;
+ 		}
+-		if (path_is_endpoint(path, "/kbsync")) {
+-			uint64_t dsid = 0ULL;
+-			std::string hw_opt;
+-			(void)parse_query_params(path, &dsid, NULL, &hw_opt);
+-			if (dsid == 0ULL) {
+-				send_http_json(cfd, 400, "Bad Request", "{\"error\":\"invalid_dsid\"}");
+-				close(cfd);
+-				return;
+-			}
+-			std::string body = g_state.build_kbsync_json(dsid, hw_opt);
+-			if (!body.empty()) {
+-				send_http_json(cfd, 200, "OK", body);
+-			} else {
+-				send_http_json(cfd, 500, "Internal Server Error", "{\"error\":\"kbsync_failed\"}");
+-			}
+-			close(cfd);
+-			return;
+-		}
+ 		/* Store V1 MD (per-DSID) endpoints */
+ 		if (path_is_endpoint(path, "/md")) {
+ 			uint64_t dsid = 0ULL;
+@@ -3194,7 +3174,12 @@ handle_client(int cfd)
+ 			return;
+ 		}
+ 		if (strcmp(path, "/") == 0 || strcmp(path, "/v1/headers") == 0 || reprov) {
++			static int told = -1;
+ 			std::string body = g_state.build_headers_json(reprov);
++			if (told != (body.empty() ? 0 : 1)) {
++				told = body.empty() ? 0 : 1;
++				ih_tell(told ? "identity from Apple: OK" : "identity from Apple: FAILED");
++			}
+ 			if (!body.empty()) {
+ 				send_http_json(cfd, 200, "OK", body);
+ 			} else {
+@@ -3222,6 +3207,11 @@ main(int argc, char **argv)
+ 	(void)sigaction(SIGTERM, &sa_term, NULL);
+ 	(void)sigaction(SIGINT, &sa_term, NULL);
+ 
++	if (!ih_apple_id_on()) {
++		fprintf(stderr, "[redwood_anisetted] apple_id=1 not among the boot arguments: not started\n");
++		(void)unlink("/private/var/hakios_sapd/anisette_url.txt");
++		return 0;
++	}
+ 	uint16_t port = RW_ANI_DEFAULT_PORT;
+ 	for (int i = 1; i < argc; i++) {
+ 		if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
+@@ -3265,7 +3255,17 @@ main(int argc, char **argv)
+ 	fprintf(stderr, "[redwood_anisetted] listening on 127.0.0.1:%u state_dir=%s (apple-auth %s)\n",
+ 	    (unsigned)port, g_state.state_dir.c_str(), apple_auth::version());
+ 
+-	g_fpdec.start();
++	/* (ios-hyper) from here on the hooks may ask: their address file, written by the one who answers */
++	{
++		static const char url[] = "http://127.0.0.1:6969\n";
++
++		(void)mkdir("/private/var/hakios_sapd", 0755);
++		(void)chmod("/private/var/hakios_sapd", 0755);
++		bool there = atomic_write_file("/private/var/hakios_sapd/anisette_url.txt", url, sizeof(url) - 1, 0644);
++		(void)chmod("/private/var/hakios_sapd/anisette_url.txt", 0644);
++		ih_tell(there ? "sign-in service started" : "sign-in service: its address file could not be written");
++	}
++	int first_tries = 0;   /* the identity is asked for once the network is up, not at the first sign-in: 15 s apart, 20 times */
+ 
+ 	while (!g_stop) {
+ 		struct pollfd pfd;
+@@ -3273,7 +3273,16 @@ main(int argc, char **argv)
+ 		pfd.events = POLLIN;
+ 		pfd.revents = 0;
+ 		/* Zero idle dark-standby timer wakeups (0.000/s): sleep indefinitely until request or SIGTERM */
+-		int pr = poll(&pfd, 1, -1);
++		int pr = poll(&pfd, 1, first_tries < 20 ? 15000 : -1);
++		if (pr == 0) {
++			@autoreleasepool {
++				first_tries++;
++				if (!g_state.build_headers_json(false).empty()) {
++					first_tries = 20;
++					ih_tell("identity ready");
++				}
++			}
++		}
+ 		if (pr <= 0) continue;
+ 		if ((pfd.revents & (POLLERR | POLLNVAL)) != 0 && (pfd.revents & POLLIN) == 0) {
+ 			break;
+@@ -3290,7 +3299,6 @@ main(int argc, char **argv)
+ 		handle_client(cfd);
+ 	}
+ 
+-	g_fpdec.stop();
+ 	close(lfd);
+ 	fprintf(stderr, "[redwood_anisetted] clean shutdown\n");
+ 	return 0;
