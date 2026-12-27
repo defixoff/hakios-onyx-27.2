@@ -1962,7 +1962,9 @@ ufs_klog_thread(void *arg __unused, wait_result_t wr __unused)
 			continue;
 		}
 		uint64_t write_len = ((uint64_t)n + 1u + 4095u) & ~4095ULL;
-		if (write_len > UFS_KLOG_BYTES + 4096u) {
+		if (write_len + 4096u <= UFS_KLOG_BYTES + 4096u) {
+			write_len += 4096u;
+		} else {
 			write_len = UFS_KLOG_BYTES + 4096u;
 		}
 		if (write_len > n) {

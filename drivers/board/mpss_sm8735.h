@@ -849,48 +849,57 @@ mpss_sm8735_thread(__unused void *arg, __unused wait_result_t w)
 			hakios_mpss_ipa55_faults("after data path");
 		}
 	}
-	if (!mpss_sm8735_load_pas("modem_dtb", MPSS_SM8735_DTB_PAS, MPSS_SM8735_DTB_MEM, MPSS_SM8735_DTB_SIZE) ||
-	    !mpss_sm8735_load_pas("modem", MPSS_SM8735_PAS, MPSS_SM8735_MEM, MPSS_SM8735_MEM_SIZE)) {
-		tell("mpss: SM8735 modem failed to start\n");
-		hakios_mpss_state = -1;
+	for (unsigned attempt = 1; attempt <= 3; attempt++) {
+		if (attempt > 1) {
+			uint64_t ans = ~0ull;
+			tell("mpss: no READY after 10 s: retrying SM8735 modem boot (attempt %u/3)\n", attempt);
+			(void)hakios_scm_call(SCM_PAS_SHUTDOWN | SCM_64 | SCM_SIP, SCM_ONE_VALUE, MPSS_SM8735_PAS, 0, 0, &ans);
+			(void)hakios_scm_call(SCM_PAS_SHUTDOWN | SCM_64 | SCM_SIP, SCM_ONE_VALUE, MPSS_SM8735_DTB_PAS, 0, 0, &ans);
+			sleep_ms(300);
+			(void)mpss_sm8735_rails(384, 320);
+			(void)mailbox_send("{class: image, res: load_state, name: modem, val: on}");
+		}
+		if (!mpss_sm8735_load_pas("modem_dtb", MPSS_SM8735_DTB_PAS, MPSS_SM8735_DTB_MEM, MPSS_SM8735_DTB_SIZE) ||
+		    !mpss_sm8735_load_pas("modem", MPSS_SM8735_PAS, MPSS_SM8735_MEM, MPSS_SM8735_MEM_SIZE)) {
+			tell("mpss: SM8735 modem failed to start (attempt %u/3)\n", attempt);
+			continue;
+		}
 		mpss_sm8735_tz_over = true;
-		thread_terminate(current_thread());
-		return;
-	}
-	mpss_sm8735_tz_over = true;
-	began = now_us();
-	while (now_us() - began < 30000000ull) {
-		struct smp2p words;
-		uint32_t state = 0;
+		began = now_us();
+		last = ~0u;
+		while (now_us() - began < 10000000ull) {
+			struct smp2p words;
+			uint32_t state = 0;
 
-		if (at == 0) {
-			at = mpss_smem_item(MPSS_ITEM_SMP2P, &size);
+			if (at == 0) {
+				at = mpss_smem_item(MPSS_ITEM_SMP2P, &size);
+			}
+			if (at != 0 && smem_peek(at, &words, sizeof(words)) && words.magic == SMP2P_MAGIC) {
+				int e = smp2p_entry(&words, "slave-kernel");
+				state = e < 0 ? 0 : words.entry[e].value;
+			}
+			if (state != last) {
+				tell("mpss: +%llu ms SMP2P state %#x%s%s\n", (now_us() - began) / 1000, state,
+				    (state & 2) ? " READY" : "", (state & 1) ? " FATAL" : "");
+				last = state;
+			}
+			if (state & 1) {
+				break;
+			}
+			if (state & 2) {
+				tell("mpss: THE MODEM IS UP (READY after %llu ms, attempt %u)\n",
+				    (now_us() - began) / 1000, attempt);
+				hakios_mpss_state = 1;
+				hakios_mpss_attach();
+				thread_terminate(current_thread());
+				return;
+			}
+			sleep_ms(20);
 		}
-		if (at != 0 && smem_peek(at, &words, sizeof(words)) && words.magic == SMP2P_MAGIC) {
-			int e = smp2p_entry(&words, "slave-kernel");
-			state = e < 0 ? 0 : words.entry[e].value;
-		}
-		if (state != last) {
-			tell("mpss: +%llu ms SMP2P state %#x%s%s\n", (now_us() - began) / 1000, state,
-			    (state & 2) ? " READY" : "", (state & 1) ? " FATAL" : "");
-			last = state;
-		}
-		if (state & 1) {
-			hakios_mpss_state = -1;
-			thread_terminate(current_thread());
-			return;
-		}
-		if (state & 2) {
-			tell("mpss: THE MODEM IS UP (READY after %llu ms)\n", (now_us() - began) / 1000);
-			hakios_mpss_state = 1;
-			hakios_mpss_attach();
-			thread_terminate(current_thread());
-			return;
-		}
-		sleep_ms(20);
 	}
-	tell("mpss: no READY from SM8735 modem in 30 s\n");
+	tell("mpss: no READY from SM8735 modem after 3 attempts\n");
 	hakios_mpss_state = -1;
+	mpss_sm8735_tz_over = true;
 	thread_terminate(current_thread());
 }
 
