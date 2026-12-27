@@ -39,5 +39,5 @@ struct payload_entry { char name[16]; uint32_t size; uint32_t reserved; };
 /* RAM reserved for the payload in the UEFI memory map. -DPAYLOAD_MAX_SIZE=... where the reservation is
  * bigger. */
 #ifndef PAYLOAD_MAX_SIZE
-#define PAYLOAD_MAX_SIZE    0x04000000ULL
+#define PAYLOAD_MAX_SIZE    0x08000000ULL
 #endif

@@ -670,11 +670,8 @@ def main():
         pack.append('--dense-dyld')
     subprocess.run(pack + ['-o', out[0], 'System=' + WORK], check=True)
     if os.path.getsize(out[0]) > 0xffffffff:
-        if not METAL:
-            raise SystemExit('System image exceeds fastboot\'s 4 GiB - 1 download limit')
-        # (--metal: an image for the flash, which has no such limit)
-        print(f'mkimage26: {os.path.getsize(out[0]) / 1e9:.2f} GB: for the flash only (darwin/tools/darwin-write.py), '
-              'past what one fastboot download takes into RAM')
+        print(f'mkimage26: {os.path.getsize(out[0]) / (1024**3):.2f} GiB: exceeds single-download 4 GiB fastboot limit; '
+              'xnuloader will stage it in chunks via "oem ramdisk" + "oem ramdisk append"')
 
 
 if __name__ == '__main__':

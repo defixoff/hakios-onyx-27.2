@@ -22,7 +22,7 @@ import argparse, gzip, os, struct, subprocess, sys, zlib
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 HKUB_MAGIC, HKUB_VERSION = b'HKUB', 1
-PAYLOAD_MAX = 0x04000000 - 0x100000          # the loader's payload area less the panic log (xnuloader/loader.c)
+PAYLOAD_MAX = 0x08000000 - 0x100000          # the loader's payload area less the panic log (xnuloader/loader.c)
 
 
 def container(entries):

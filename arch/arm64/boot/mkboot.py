@@ -33,7 +33,7 @@ sys.path.insert(0, str(REPO / 'tools'))
 import boards  # noqa: E402  (arch/arm64/boot/dts/NAME/board.dts)
 
 PAYLOAD_MAGIC = b'XNUP'
-PAYLOAD_MAX = 0x04000000         # what the payload reservation of the UEFI's memory map holds (loader.c PAYLOAD_MAX_SIZE)
+PAYLOAD_MAX = 0x08000000         # what the payload reservation of the UEFI's memory map holds (loader.c PAYLOAD_MAX_SIZE)
 # Android's boot image, version 0 to 2 (system/tools/mkbootimg): the addresses mkbootimg gives by default.
 # The bootloaders that start these UEFIs take the kernel from its place in the file and ignore them.
 BASE, KERNEL_OFFSET, RAMDISK_OFFSET, TAGS_OFFSET, DTB_OFFSET = 0x10000000, 0x00008000, 0x01000000, 0x00000100, 0x01f00000
