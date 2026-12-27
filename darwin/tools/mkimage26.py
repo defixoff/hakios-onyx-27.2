@@ -105,7 +105,7 @@ EMOJI = 'System/Library/Fonts/CoreAddition/AppleColorEmoji-160px.ttc'
 # QuartzCore's shader resource stays beside its bundle, even with hardware graphics disabled.
 KEPT_FILES = ('System/Library/PrivateFrameworks/AppIntentSchemas.framework/AppIntentSchemas.sqlite',
               'System/Library/Frameworks/QuartzCore.framework/default.metallib')
-LOCTABLE_KEEP = ('en', 'Base', 'English', 'en_US', 'en_GB')
+LOCTABLE_KEEP = ('en', 'Base', 'English', 'en_US', 'en_GB', 'ru', 'Russian', 'ru_RU')
 # METAL=1: what the Metal driver (components/metal/src/metal_driver.m) needs that the rules above leave out. SpringBoard
 # makes an MPSImageGaussianBlur (Siri's orb) as soon as Metal has a device, and MetalPerformanceShaders asserts
 # without its kernels' libraries ("metallib not found: default.metallib for identifier

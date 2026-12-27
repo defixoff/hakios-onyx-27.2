@@ -355,8 +355,34 @@ ufs_page_wrong(void)
  * Native blocks [lba, lba + count) of partition part, one request of at most the buffer's size:
  * read into dst, or, with src, written from there. Called with ufs_lock held.
  */
+static int ufs_request_raw(uint32_t op, uint32_t part, uint64_t lba, uint64_t count, uint8_t *dst, const uint8_t *src);
+__attribute__((weak)) extern void hakios_scm_serialize(bool enter);
+
+/*
+ * (from ios-onyx) Serialize UEFI storage requests with TrustZone/SCM calls so booting from flash
+ * (root_apfs=ufs_darwin) never races with modem PAS auth or ADSP/camera bring-up. ufs_scm=0 disables.
+ */
 static int
 ufs_request(uint32_t op, uint32_t part, uint64_t lba, uint64_t count, uint8_t *dst, const uint8_t *src)
+{
+	static int with_scm = -1;
+	int r, arg = 1;
+
+	if (with_scm < 0) {
+		with_scm = !(PE_parse_boot_argn("ufs_scm", &arg, sizeof(arg)) && arg == 0) && hakios_scm_serialize != NULL;
+		printf("ufs: requests %s the TrustZone lock (ufs_scm=%d)\n", with_scm ? "take" : "do not take", with_scm);
+	}
+	if (!with_scm) {
+		return ufs_request_raw(op, part, lba, count, dst, src);
+	}
+	hakios_scm_serialize(true);
+	r = ufs_request_raw(op, part, lba, count, dst, src);
+	hakios_scm_serialize(false);
+	return r;
+}
+
+static int
+ufs_request_raw(uint32_t op, uint32_t part, uint64_t lba, uint64_t count, uint8_t *dst, const uint8_t *src)
 {
 	uint64_t bytes = count * ufs_page->part[part].block_size, started, waited_ms = 0;
 	uint32_t seq = ++ufs_seq;
@@ -1902,6 +1928,53 @@ SYSCTL_QUAD(_kern_hakios, OID_AUTO, ufs_native_fallbacks, CTLFLAG_RD | CTLFLAG_L
 
 /* ---- bringing it up ---- */
 
+#define UFS_KLOG_FIRST     (UFS_VAR_FIRST - 512ULL)     /* 2 MiB raw klog slot right before var_apfs (LBA 3145216) */
+#define UFS_KLOG_BYTES     (1536u * 1024u)              /* matches LOADER_LOG_SIZE */
+
+extern uint32_t hakios_klog_snapshot(char *dst, uint32_t max_len, uint64_t *seq_out);
+static uint8_t ufs_klog_lun = 0xff;
+static uint64_t ufs_klog_lba;
+
+static void
+ufs_klog_thread(void *arg __unused, wait_result_t wr __unused)
+{
+	uint8_t *klog_buf = kalloc_data(UFS_KLOG_BYTES + 4096u, Z_WAITOK);
+	uint64_t last_seq = 0;
+
+	if (klog_buf == NULL) {
+		thread_terminate(current_thread());
+		return;
+	}
+	printf("ufs: periodic klog writer active (LUN %u, darwin LBA %llu, max %u KB)\n",
+	    ufs_klog_lun, (unsigned long long)UFS_KLOG_FIRST, UFS_KLOG_BYTES >> 10);
+	for (;;) {
+		delay_for_interval(5, NSEC_PER_SEC);
+		if (ufs_closing || ufs_dead || !ufshc_can_write()) {
+			continue;
+		}
+		uint64_t seq = 0;
+		(void)hakios_klog_snapshot(NULL, 0, &seq);
+		if (seq == last_seq) {
+			continue;
+		}
+		uint32_t n = hakios_klog_snapshot((char *)klog_buf, UFS_KLOG_BYTES, &seq);
+		if (n == 0) {
+			continue;
+		}
+		uint64_t write_len = ((uint64_t)n + 1u + 4095u) & ~4095ULL;
+		if (write_len > UFS_KLOG_BYTES + 4096u) {
+			write_len = UFS_KLOG_BYTES + 4096u;
+		}
+		if (write_len > n) {
+			bzero(klog_buf + n, (size_t)(write_len - n));
+		}
+		if (ufshc_write(ufs_klog_lun, ufs_klog_lba * 4096ULL, klog_buf, write_len) == 0) {
+			(void)ufshc_flush(ufs_klog_lun);
+			last_seq = seq;
+		}
+	}
+}
+
 void
 hakios_ufs_init(void)
 {
@@ -2094,8 +2167,17 @@ hakios_ufs_init(void)
 
 			ufs_var_lun = ufs_lun[ufs_write_part];
 			ufs_var_lba = first + UFS_VAR_FIRST;
-			ufs_var_native = ufshc_set_write_window(ufs_var_lun, ufs_var_lba,
+			ufs_klog_lun = ufs_var_lun;
+			ufs_klog_lba = first + UFS_KLOG_FIRST;
+			ufs_var_native = ufshc_set_write_window(ufs_var_lun, ufs_klog_lba,
 			    first + ufs_page->part[ufs_write_part].blocks) == 0;
+			if (ufs_var_native) {
+				thread_t klog_th;
+				if (kernel_thread_start(ufs_klog_thread, NULL, &klog_th) == KERN_SUCCESS) {
+					thread_set_thread_name(klog_th, "ufs klog");
+					thread_deallocate(klog_th);
+				}
+			}
 		}
 		printf("ufs: /dev/ufs_darwin_var: the data volume, darwin's blocks %llu..%llu (%llu MB), written %s\n",
 		    UFS_VAR_FIRST, (uint64_t)ufs_page->part[ufs_write_part].blocks - 1, ufs_var_bytes() >> 20,

@@ -99,6 +99,64 @@ static bool     loader_log_linear;       /* the pieces have been put in order: o
 static char     loader_log_scratch[LOADER_LOG_RING];
 
 /*
+ * Non-destructive snapshot of loader_log[] for periodic flash persistence (ufs.c).
+ * Writes a linear copy (head + ordered ring tail) into dst[0..max_len-1], NUL-terminated.
+ */
+uint32_t hakios_klog_snapshot(char *dst, uint32_t max_len, uint64_t *seq_out);
+uint32_t
+hakios_klog_snapshot(char *dst, uint32_t max_len, uint64_t *seq_out)
+{
+	uint32_t len = os_atomic_load(&loader_log_len, relaxed);
+	uint32_t ring_at = os_atomic_load(&loader_log_ring_at, relaxed);
+	bool wrapped = os_atomic_load(&loader_log_wrapped, relaxed);
+	bool linear = os_atomic_load(&loader_log_linear, relaxed);
+	uint32_t out = 0;
+
+	if (seq_out != NULL) {
+		*seq_out = ((uint64_t)len << 32) | (uint64_t)ring_at | ((uint64_t)(wrapped ? 1u : 0u) << 31);
+	}
+	if (dst == NULL || max_len < 64) {
+		return 0;
+	}
+	if (len > LOADER_LOG_SIZE) {
+		len = LOADER_LOG_SIZE;
+	}
+	if (ring_at > LOADER_LOG_RING) {
+		ring_at = 0;
+	}
+	if (!wrapped || linear || len <= LOADER_LOG_HEAD) {
+		uint32_t n = len < max_len - 1 ? len : max_len - 1;
+		memcpy(dst, loader_log, n);
+		out = n;
+	} else {
+		uint32_t head = LOADER_LOG_HEAD;
+		if (head > max_len - 1) {
+			head = max_len - 1;
+		}
+		memcpy(dst, loader_log, head);
+		out = head;
+		uint32_t tail1 = LOADER_LOG_RING - ring_at;
+		if (out + tail1 > max_len - 1) {
+			tail1 = max_len - 1 - out;
+		}
+		if (tail1 > 0) {
+			memcpy(dst + out, loader_log + LOADER_LOG_HEAD + ring_at, tail1);
+			out += tail1;
+		}
+		uint32_t tail2 = ring_at;
+		if (out + tail2 > max_len - 1) {
+			tail2 = max_len - 1 - out;
+		}
+		if (tail2 > 0) {
+			memcpy(dst + out, loader_log + LOADER_LOG_HEAD, tail2);
+			out += tail2;
+		}
+	}
+	dst[out] = '\0';
+	return out;
+}
+
+/*
  * Characters come from every processor, and from interrupt handlers on top of whatever was
  * writing one. The lock is of the simplest kind, good from the first line of C code to the
  * last of a panic; whoever cannot have it for a long while (its holder is gone: a panic
