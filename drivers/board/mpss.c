@@ -11444,6 +11444,16 @@ voice_device(void)
 	}
 }
 
+/* Pre-create /dev/hakios-sms and /dev/hakios-voice before launchd starts callservicesd/imagent,
+ * so they never fail with ENOENT while SM8735 modem boots asynchronously (~30-60s later). */
+void hakios_mpss_early_devs(void);
+void
+hakios_mpss_early_devs(void)
+{
+	sms_device();
+	voice_device();
+}
+
 static void
 voice_receive(void *context, __unused uint32_t node, __unused uint32_t port, const void *data, size_t length)
 {

@@ -901,6 +901,10 @@ hakios_mpss_sm8735_start(void)
 	if (hakios_board()->soc == NULL || strcmp(hakios_board()->soc, "sm8735") != 0) {
 		return;
 	}
+	{
+		extern void hakios_mpss_early_devs(void);
+		hakios_mpss_early_devs();
+	}
 	if (kernel_thread_start(mpss_sm8735_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 		tell("mpss: SM8735 modem bring-up started (mpss=%u cell=%u)\n", mpss_arg, cell_arg);
