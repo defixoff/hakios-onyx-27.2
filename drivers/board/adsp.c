@@ -3830,11 +3830,7 @@ run_steps(void)
 		}
 		tell("adsp: step %u: done\n", step);
 		done = step;
-		if (step == 10) {
-			adsp_step7_done = true;
-		}
 	}
-	adsp_step7_done = true;
 	step = done;
 	new_from = STEPS + 1;
 	steps_over(done);
@@ -3890,6 +3886,7 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 		tell("adsp: THE AUDIO DSP IS UP AND LINKED, its audio services %s, %llu ms after the kernel began on it (the "
 		    "root's waited for included): node %u, %u services; it stays on\n",
 		    spf_up ? "up (SPF/GPR)" : (audio_up ? "up (APR)" : "not up"), (now_us() - began) / 1000, qrtr_peer, services);
+		adsp_step7_done = true;
 		if (mpss_sm8735_active) {
 			for (unsigned w = 0; w < 250 && hakios_mpss_state == 0; w++) {
 				sleep_ms(100);

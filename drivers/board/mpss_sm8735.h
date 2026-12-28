@@ -817,7 +817,7 @@ mpss_sm8735_thread(__unused void *arg, __unused wait_result_t w)
 		for (unsigned s = 0; s < 75 && !adsp_step7_done; s++) {
 			sleep_ms(1000);
 		}
-		sleep_ms(2000);
+		sleep_ms(500);
 	} else {
 		sleep_ms(20000);
 	}
@@ -881,6 +881,7 @@ mpss_sm8735_thread(__unused void *arg, __unused wait_result_t w)
 			(void)hakios_scm_call(SCM_PAS_SHUTDOWN | SCM_64 | SCM_SIP, SCM_ONE_VALUE, MPSS_SM8735_DTB_PAS, 0, 0, &ans2);
 			(void)mailbox_send("{class: image, res: load_state, name: modem, val: off}");
 			sleep_ms(800);
+			(void)mpss_sm8735_assign(0x84a00000ull, 0x3700000ull);
 			(void)mpss_sm8735_rails(384, 384, 320);
 			(void)mailbox_send("{class: image, res: load_state, name: modem, val: on}");
 			(void)mpss_sm8735_our_item();
