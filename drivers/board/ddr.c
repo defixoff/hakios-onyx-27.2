@@ -151,6 +151,14 @@ static uint32_t ddr_cur_vote;
 static uint32_t ddr_hi_vote = 0x3fff;
 static bool ddr_voted;
 static volatile bool ddr_stopping;
+static uint32_t ddr_wake_event;
+
+void hakios_ddr_wake(void);
+void
+hakios_ddr_wake(void)
+{
+	thread_wakeup((event_t)&ddr_wake_event);
+}
 
 /* (bsd/dev/board/input.c: the RPMh command slots are the touch driver's and the Wi-Fi's too) */
 extern void hakios_rpmh_lock(void);
@@ -292,7 +300,8 @@ ddr_adapt_thread(__unused void *arg, __unused wait_result_t wr)
 		uint64_t now, dt_ns = 0, dt_ms;
 		uint32_t want;
 
-		delay_for_interval(period, NSEC_PER_MSEC);
+		assert_wait_timeout((event_t)&ddr_wake_event, THREAD_UNINT, period, NSEC_PER_MSEC);
+		thread_block(THREAD_CONTINUE_NULL);
 		if (ddr_stopping || !ddr_voted) {
 			break;
 		}
@@ -309,7 +318,7 @@ ddr_adapt_thread(__unused void *arg, __unused wait_result_t wr)
 		}
 
 		screen_on = hakios_backlight_is_on();
-		if (!screen_on) {
+		if (!screen_on && !hakios_cpufreq_is_moving()) {
 			want = sleep_vote;
 			quiet_ticks = DDR_DOWN_TICKS;
 		} else if (hakios_cpufreq_is_moving() || hakios_a8xx_is_busy()) {

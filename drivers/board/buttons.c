@@ -238,6 +238,9 @@ now_text(char *text, size_t size, uint64_t now)
 }
 
 extern bool hakios_backlight_is_on(void);
+__attribute__((weak)) extern void hakios_cpufreq_hint(void);
+__attribute__((weak)) extern void hakios_ddr_wake(void);
+__attribute__((weak)) extern void hakios_a8xx_touched(void);
 
 static void
 button_look(struct button *b, bool pressed)
@@ -246,6 +249,18 @@ button_look(struct button *b, bool pressed)
 	bool steady = pressed == b->last;
 	char when[64];
 
+	if (b == &power && pressed && b->live && !b->down) {
+		/* Pre-warm CPU, DDR, and GPU on the very first sample of power press for instant wake */
+		if (hakios_cpufreq_hint != NULL) {
+			hakios_cpufreq_hint();
+		}
+		if (hakios_ddr_wake != NULL) {
+			hakios_ddr_wake();
+		}
+		if (hakios_a8xx_touched != NULL) {
+			hakios_a8xx_touched();
+		}
+	}
 	b->last = pressed;
 	if (!b->usable || !steady) {
 		return;
@@ -577,7 +592,7 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 			}
 			break;
 		}
-		delay_for_interval(hakios_backlight_is_on() ? POLL_MS : 50u, NSEC_PER_MSEC);
+		delay_for_interval(POLL_MS, NSEC_PER_MSEC);
 	}
 out:
 	if (steps < 5) {

@@ -632,9 +632,10 @@ gov_look(const uint32_t *busy)
 	const uint64_t touch = hakios_touch_last;
 	const uint64_t pic = &hakios_picture_moved != NULL ? hakios_picture_moved : 0;
 	const uint64_t hint = os_atomic_load(&gov_hint_at, relaxed);
+	const bool waking = !screen_on && gov_is_recent(now, hint, gov_hint_span);
 	const bool touched = screen_on && gov_is_recent(now, touch, gov_touch_span);
 	const bool fresh_touch = screen_on && gov_is_recent(now, touch, gov_fresh_span);
-	const bool moving = touched || (screen_on && (gov_is_recent(now, pic, gov_hint_span) ||
+	const bool moving = waking || touched || (screen_on && (gov_is_recent(now, pic, gov_hint_span) ||
 	    gov_is_recent(now, hint, gov_hint_span)));
 	const uint32_t late_now = &hakios_frames_late != NULL ? hakios_frames_late : 0;
 	const bool late_boost = moving && late_now != gov_late_prev;
@@ -668,7 +669,7 @@ gov_look(const uint32_t *busy)
 		if (cap > g->top) {
 			cap = g->top;
 		}
-		if (!screen_on && cap > g->top / 2) {
+		if (!screen_on && !waking && cap > g->top / 2) {
 			cap = g->top / 2;
 		}
 		/* Apply motion floor ONLY to clusters doing real work (>= GOV_LIVE_BUSY) or efficiency/mid
@@ -784,7 +785,7 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 		uint32_t busy_of[32] = { 0 }, peak_busy = 0;
 		bool screen_on = hakios_backlight_is_on();
 
-		delay_for_interval(screen_on ? PARK_MS : 32u, NSEC_PER_MSEC);
+		delay_for_interval((screen_on || hakios_cpufreq_is_moving()) ? PARK_MS : 32u, NSEC_PER_MSEC);
 		now = mach_absolute_time();
 		for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS && i < 32; i++) {
 			uint64_t idle = 0, busy;
@@ -832,7 +833,7 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 					thermal_hold_until = now + thermal_hold_span;
 				}
 			}
-			if (!screen_on) {
+			if (!screen_on && !hakios_cpufreq_is_moving()) {
 				want_mask = sleep_mask;
 				idle_calm = 0;
 			} else if (guard >= 1 || (thermal_hold_until != 0 && (guard > 0 || now < thermal_hold_until))) {
