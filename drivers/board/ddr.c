@@ -141,8 +141,9 @@ ddr_slots(void)
 #define DDR_REST                1024            /* the vote left for the loader (ddr_rest=N); see hakios_ddr_quiesce() */
 #define DDR_IDLE_DEFAULT        1024            /* idle vote while screen is on and UI/GPU are quiet (ddr_idle=N) */
 #define DDR_SLEEP_DEFAULT       512             /* vote while screen is off (ddr_sleep=N) */
+#define DDR_MID_DEFAULT         4096            /* mid vote (~12.4 GB/s) for normal 120 Hz UI/video */
 #define DDR_ADAPT_PERIOD_MS     25              /* active polling interval for adaptive DDR */
-#define DDR_DOWN_TICKS          6               /* 150 ms quiet before stepping DDR down */
+#define DDR_DOWN_TICKS          4               /* 100 ms quiet before stepping DDR down */
 
 static vm_offset_t ddr_rsc;
 static uint32_t ddr_mc0, ddr_sh0, ddr_acv;
@@ -158,6 +159,7 @@ extern bool hakios_backlight_is_on(void);
 extern bool hakios_cpufreq_is_moving(void);
 extern uint32_t hakios_thermal_guard(void);
 extern bool hakios_a8xx_is_busy(void);
+extern uint32_t hakios_adreno_core_mhz(void);
 
 /* What RPMh is told for the bus clock manager of that name; 0: the command database has none. */
 static uint32_t
@@ -312,12 +314,19 @@ ddr_adapt_thread(__unused void *arg, __unused wait_result_t wr)
 			quiet_ticks = DDR_DOWN_TICKS;
 		} else if (hakios_cpufreq_is_moving() || hakios_a8xx_is_busy()) {
 			uint32_t guard = hakios_thermal_guard();
-			if (guard >= 6 && ddr_hi_vote > 6144) {
-				want = 6144u;
-			} else if (guard >= 3 && ddr_hi_vote > 8192) {
-				want = 8192u;
+			uint32_t gpu_mhz = hakios_adreno_core_mhz();
+			if (gpu_mhz >= 640u) {
+				/* Heavy GPU/3D workload: scale DDR high, bounded by thermal guard */
+				if (guard >= 5 && ddr_hi_vote > 6144u) {
+					want = 6144u;
+				} else if (guard >= 2 && ddr_hi_vote > 8192u) {
+					want = 8192u;
+				} else {
+					want = ddr_hi_vote;
+				}
 			} else {
-				want = ddr_hi_vote;
+				/* Normal 120 Hz UI/scrolling/video: 4096 (~12.4 GB/s) stays cool & snappy */
+				want = MIN(ddr_hi_vote, (uint32_t)DDR_MID_DEFAULT);
 			}
 			quiet_ticks = 0;
 		} else {

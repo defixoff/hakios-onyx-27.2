@@ -3117,9 +3117,9 @@ a8xx_gov_touched(uint64_t now, uint32_t touch_ms)
 static void
 a8xx_gov_thread(__unused void *param, __unused wait_result_t wr)
 {
-	uint32_t look_ms = 16, wake_mhz = 937, frame_us = 3000, touch_ms = 250;
+	uint32_t look_ms = 16, wake_mhz = 510, frame_us = 4800, touch_ms = 160;
 	uint32_t top = core_top_opp >= 1 && core_top_opp < A8XX_SPEED_COUNT ? core_top_opp : 11;
-	uint32_t least_opp = MIN(top, 4u); /* OPP4 = 644 MHz while actively touching/animating; OPP2 = 362 MHz otherwise; OPP1 = 264 MHz at rest */
+	uint32_t least_opp = MIN(top, 2u); /* OPP2 = 362 MHz (SVS_L0, low BW) during light motion; OPP3 = 510 MHz on touch; OPP1 = 264 MHz at rest */
 	uint32_t at = core_opp, wake_opp = 8, votes = 0, quiet_looks = 0, down = 0, down_most = 0;
 	uint32_t frame_raised = 0, submitted = a8xx_gov_submissions;
 	uint32_t ms_at[A8XX_SPEED_COUNT] = { 0 };
@@ -3133,9 +3133,9 @@ a8xx_gov_thread(__unused void *param, __unused wait_result_t wr)
 	if (look_ms < 4 || look_ms > 200) {
 		look_ms = 16;
 	}
-	idle_looks = (300u + look_ms - 1u) / look_ms;
-	idle_quiet_looks = (110u + look_ms - 1u) / look_ms;
-	down_looks = (160u + look_ms - 1u) / look_ms;
+	idle_looks = (160u + look_ms - 1u) / look_ms;
+	idle_quiet_looks = (64u + look_ms - 1u) / look_ms;
+	down_looks = (80u + look_ms - 1u) / look_ms;
 	for (uint32_t i = 1; i < A8XX_SPEED_COUNT; i++) {
 		if (a8xx_speeds[i].khz / 1000u >= wake_mhz) {
 			wake_opp = i;
@@ -3219,9 +3219,9 @@ a8xx_gov_thread(__unused void *param, __unused wait_result_t wr)
 			uint32_t trim = (guard + 1u) / 2u;
 			cap = top > trim ? top - trim : 1u;
 		}
-		eff_least = (touched || moving)
-		    ? (warm == 0u ? least_opp : (warm == 1u ? MIN(least_opp, 3u) : MIN(least_opp, 2u)))
-		    : MIN(top, 2u);
+		eff_least = touched
+		    ? (warm == 0u ? MIN(top, 3u) : MIN(top, 2u))
+		    : MIN(top, least_opp);
 		if (cap < MIN(top, eff_least)) {
 			cap = MIN(top, eff_least);
 		}
@@ -3276,8 +3276,8 @@ a8xx_gov_thread(__unused void *param, __unused wait_result_t wr)
 		} else {
 			quiet_looks = 0;
 			load = dt_us != 0 ? (uint32_t)MIN(100u, busy_us * 100u / dt_us) : 0u;
-			load_target = warm == 0u ? 55u : (warm == 1u ? 68u : 80u);
-			a8xx_gov_active = touched || moving || load >= 10u || longest_us >= 2000u;
+			load_target = warm == 0u ? 65u : (warm == 1u ? 75u : 85u);
+			a8xx_gov_active = touched || load >= 15u || longest_us >= 3000u;
 			need = (uint32_t)((uint64_t)(a8xx_speeds[at].khz / 1000u) * load / load_target);
 			if (frame_us != 0 && longest_us > frame_us) {
 				uint32_t fneed = (uint32_t)MIN((uint64_t)(a8xx_speeds[at].khz / 1000u) * longest_us / frame_us, 100000u);
@@ -3291,8 +3291,8 @@ a8xx_gov_thread(__unused void *param, __unused wait_result_t wr)
 			if (load >= 85u) {
 				want = cap;
 			}
-			if (touched && want < MIN(cap, warm >= 2u ? least_opp : wake_opp)) {
-				want = MIN(cap, warm >= 2u ? least_opp : wake_opp);
+			if (touched && want < MIN(cap, warm >= 2u ? MIN(top, 2u) : wake_opp)) {
+				want = MIN(cap, warm >= 2u ? MIN(top, 2u) : wake_opp);
 			}
 			if (want >= at || at > cap) {
 				down = down_most = 0;

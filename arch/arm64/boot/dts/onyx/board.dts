@@ -12,7 +12,7 @@
 
 	// Thermal throttling floors (MHz) for the 4 SM8735 EPSS domains (cpu0-1, cpu5-6, cpu7, cpu2-4)
 	thermal {
-		floor-mhz = <1000 1100 1100 1100>;
+		floor-mhz = <900 1500 1100 1500>;
 	};
 
 	// Panel: qcom,mdss_dsi_o10u_42_02_0a_dsc_vid (1280x2772 @ 120 Hz AMOLED)

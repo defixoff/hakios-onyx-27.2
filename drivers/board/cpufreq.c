@@ -470,8 +470,8 @@ static bool park_adapt_wanted;
  * at its top row (hakios_ddr_quiesce, on every way back).
  */
 #define GOV_HEADROOM_PCT        125
-#define GOV_UP_BUSY             90
-#define GOV_DOWN_LOOKS          4
+#define GOV_UP_BUSY             82
+#define GOV_DOWN_LOOKS          3
 #define GOV_ROWS                40
 /*
  * And while the interface moves -- a finger on the screen, or a frame shown (hakios_cpufreq_hint(): the touch driver's
@@ -481,16 +481,16 @@ static bool park_adapt_wanted;
  * came 26 ms or more after the one before, the cores' rows at the bottom in the thermal lines of those seconds
  * (tour warm2, 25.11). Up at the next look (PARK_MS) after the hint, down as before once the hints stop.
  */
-#define GOV_HINT_MS             200
-#define GOV_TOUCH_MS            250
-#define GOV_TOUCH_FRESH_MS      80
-#define GOV_LIVE_BUSY           15              /* cluster must be >= 15% busy to receive motion floor */
+#define GOV_HINT_MS             100
+#define GOV_TOUCH_MS            160
+#define GOV_TOUCH_FRESH_MS      60
+#define GOV_LIVE_BUSY           20              /* cluster must be >= 20% busy to receive motion floor */
 /*
- * Smart per-cluster motion floor (80% of top speed, applied only to clusters that are actually busy >= 15%
- * or on a fresh touch for non-prime clusters; idle clusters stay at min OPP). Heavy bursts (most >= GOV_UP_BUSY
+ * Efficiency-tuned per-cluster motion floor (60% of top speed, ~1.6-1.8 GHz on A720: peak perf/Watt
+ * for 120 Hz UI without thermal runaway; idle clusters stay at min OPP). Heavy bursts (most >= GOV_UP_BUSY
  * or late frames during motion) immediately scale to 100% cap.
  */
-#define GOV_HINT_PCT            80
+#define GOV_HINT_PCT            60
 /* (boot-arg gov_hint_pct=N and sysctl kern.hakios.gov_hint_pct: another floor while the interface moves, 0 to 100 -- for
  * an A/B in one boot, the governor taking a change at its next look) */
 static uint32_t gov_hint_pct = GOV_HINT_PCT;
@@ -561,8 +561,8 @@ gov_start(void)
 		struct gov_group *g = &gov[d];
 		uint32_t top_khz = 0;
 
-		if (had[d] == 0 || had[d] != board->cpufreq.domain_cores[d]) {
-			continue;               /* (none of ours, or a core of the loader's in it) */
+		if (had[d] == 0) {
+			continue;               /* (none of ours) */
 		}
 		g->base = domain_map(d);
 		if (g->base == 0) {
@@ -671,9 +671,9 @@ gov_look(const uint32_t *busy)
 		if (!screen_on && cap > g->top / 2) {
 			cap = g->top / 2;
 		}
-		/* Apply motion floor ONLY to clusters doing real work (>= GOV_LIVE_BUSY) or non-prime
-		 * clusters during a fresh touch. Completely idle clusters stay at min OPP to save power & heat. */
-		if (moving && (most >= GOV_LIVE_BUSY || (fresh_touch && d < 3))) {
+		/* Apply motion floor ONLY to clusters doing real work (>= GOV_LIVE_BUSY) or efficiency/mid
+		 * clusters (d != prime) during a fresh touch. Completely idle clusters stay at min OPP. */
+		if (moving && (most >= GOV_LIVE_BUSY || (fresh_touch && d < 2))) {
 			uint32_t floor_r = late_boost ? cap : g->hint_row;
 			if (!late_boost && guard >= 2 && floor_r > (cap * 3u) / 4u) {
 				floor_r = (cap * 3u) / 4u;
@@ -827,7 +827,7 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 			uint32_t guard = hakios_thermal_guard();
 			uint32_t want_mask = all;
 
-			if (guard >= 2) {
+			if (guard >= 1) {
 				if (thermal_hold_until == 0) {
 					thermal_hold_until = now + thermal_hold_span;
 				}
@@ -835,23 +835,23 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 			if (!screen_on) {
 				want_mask = sleep_mask;
 				idle_calm = 0;
-			} else if (guard >= 2 || (thermal_hold_until != 0 && (guard > 0 || now < thermal_hold_until))) {
+			} else if (guard >= 1 || (thermal_hold_until != 0 && (guard > 0 || now < thermal_hold_until))) {
 				want_mask = all & ~prime_mask;
 				idle_calm = 0;
-			} else if (hakios_cpufreq_is_moving() || peak_busy >= 65) {
+			} else if (peak_busy >= 75) {
 				thermal_hold_until = 0;
 				want_mask = all;
 				idle_calm = 0;
 			} else {
 				thermal_hold_until = 0;
-				if (peak_busy < 25) {
-					if (idle_calm < 50) {
+				if (peak_busy < 35) {
+					if (idle_calm < 25) {
 						idle_calm++;
 					}
 				} else {
 					idle_calm = 0;
 				}
-				if (idle_calm >= 50) {
+				if (idle_calm >= 25) {
 					want_mask = all & ~prime_mask;
 				}
 			}

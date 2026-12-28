@@ -479,13 +479,13 @@ dpuSmmuSetup(void)
 }
 
 static uint64_t
-dpuSmmuMap(const void * pixels, uint32_t bytes)
+dpuSmmuMap(const void * pixels, uint32_t bytes, const void * keepA, const void * keepB)
 {
 	if (!gDpuSmmu.ready || pixels == NULL || bytes == 0) {
 		return 0;
 	}
 	uint64_t now = mach_absolute_time();
-	unsigned s = DD_SLOTS, oldest = 0;
+	unsigned s = DD_SLOTS, oldest = DD_SLOTS;
 	uintptr_t first = (uintptr_t)pixels & ~(uintptr_t)0xfffu;
 	uint32_t pages = (uint32_t)(((uintptr_t)pixels + bytes - first + 0xfffu) >> 12);
 	bool changed = false;
@@ -497,7 +497,11 @@ dpuSmmuMap(const void * pixels, uint32_t bytes)
 		if (gDpuSmmu.slot[i].key == pixels && gDpuSmmu.slot[i].bytes == bytes) {
 			s = i;
 		}
-		if (gDpuSmmu.slot[i].used < gDpuSmmu.slot[oldest].used) {
+		if ((keepA != NULL && gDpuSmmu.slot[i].key == keepA) ||
+		    (keepB != NULL && gDpuSmmu.slot[i].key == keepB)) {
+			continue;
+		}
+		if (oldest == DD_SLOTS || gDpuSmmu.slot[i].used < gDpuSmmu.slot[oldest].used) {
 			oldest = i;
 		}
 	}
@@ -506,7 +510,7 @@ dpuSmmuMap(const void * pixels, uint32_t bytes)
 		gDpuSmmu.maps++;
 		return DD_IOVA_BASE + (uint64_t)s * DD_SLOT_BYTES + ((uintptr_t)pixels & 0xfffu);
 	}
-	s = oldest;
+	s = oldest != DD_SLOTS ? oldest : 0;
 	gDpuSmmu.slot[s].key = pixels;
 	gDpuSmmu.slot[s].bytes = bytes;
 	gDpuSmmu.remaps++;
@@ -549,6 +553,7 @@ extern "C" void loader_screen_shown(uint64_t phys);
 extern "C" void loader_screen_shown_frame(uint64_t phys, uint32_t width, uint32_t height, uint32_t stride);
 extern "C" void hakios_mmio_watch(const char * name, uint32_t phys);
 extern "C" void hakios_cpufreq_hint(void);   /* board/adreno.c: "THE BUS HUNG" */
+extern "C" bool hakios_cpufreq_is_moving(void);
 extern "C" volatile uint64_t hakios_picture_moved;
 extern "C" volatile uint32_t hakios_frames_late;
 volatile uint64_t hakios_picture_moved;
@@ -1696,6 +1701,7 @@ IOMobileFramebuffer::flipShowSurface(MiniIOSurface * s, uint64_t address)
 
 		absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
 		if (held->pixels() != NULL && fFlipVirt[0] != NULL && fFront != 0 &&
+		    !hakios_cpufreq_is_moving() &&
 		    (lastShotNs == 0 || nowNs - lastShotNs >= 3000000000ULL)) {
 			size_t copyBytes = (size_t) held->info.height * held->info.bytesPerRow;
 			size_t maxBytes = (size_t) fPanelHeight * fRowBytes;
@@ -1746,7 +1752,9 @@ IOMobileFramebuffer::scanoutOf(const uint8_t * swap, MiniIOSurface ** surfaces, 
 		const uint32_t bytes = s->info.height > 0 ?
 		    s->info.bytesPerRow * (s->info.height - 1) + s->info.width * 4 : 0;
 		if (px != NULL && bytes != 0 && s->holds(0, bytes)) {
-			*address = dpuSmmuMap(px, bytes);
+			const void * keepA = fFrontSurface != NULL ? fFrontSurface->pixels() : NULL;
+			const void * keepB = fPendingSurface != NULL ? fPendingSurface->pixels() : NULL;
+			*address = dpuSmmuMap(px, bytes, keepA, keepB);
 		}
 	}
 	return *address != 0 && (*address & 63) == 0 ? s : NULL;
