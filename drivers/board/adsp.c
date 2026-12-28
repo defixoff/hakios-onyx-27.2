@@ -3830,7 +3830,7 @@ run_steps(void)
 		}
 		tell("adsp: step %u: done\n", step);
 		done = step;
-		if (step == 7) {
+		if (step == 10) {
 			adsp_step7_done = true;
 		}
 	}
@@ -3891,7 +3891,7 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 		    "root's waited for included): node %u, %u services; it stays on\n",
 		    spf_up ? "up (SPF/GPR)" : (audio_up ? "up (APR)" : "not up"), (now_us() - began) / 1000, qrtr_peer, services);
 		if (mpss_sm8735_active) {
-			for (unsigned w = 0; w < 150 && hakios_mpss_state == 0; w++) {
+			for (unsigned w = 0; w < 250 && hakios_mpss_state == 0; w++) {
 				sleep_ms(100);
 			}
 		}

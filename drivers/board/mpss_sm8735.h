@@ -515,38 +515,54 @@ mpss_sm8735_assign(uint64_t address, uint64_t size)
 }
 
 static bool
-mpss_sm8735_rails(uint32_t cx_lvl, uint32_t mss_lvl)
+mpss_sm8735_rails(uint32_t cx_lvl, uint32_t mx_lvl, uint32_t mss_lvl)
 {
 	const struct hakios_board *b = hakios_board();
 	const struct cmd_db_header *db = (const struct cmd_db_header *)ml_io_map_wcomb(b->rpmh.cmd_db, CMD_DB_SIZE);
-	uint16_t cx_lvls[16], mss_lvls[16];
-	unsigned cx_cnt = 0, mss_cnt = 0;
-	uint32_t addrs[2], data[2] = { 0, 0 };
+	uint16_t cx_lvls[16], mx_lvls[16], mss_lvls[16];
+	unsigned cx_cnt = 0, mx_cnt = 0, mss_cnt = 0;
+	uint32_t addrs[3], data[3] = { 0, 0, 0 };
+	unsigned n = 0;
 	const char *err;
 
 	if (!hakios_cmd_db_valid(db)) {
 		return false;
 	}
-	addrs[0] = hakios_cmd_db_levels(db, CMD_DB_SIZE, "cx.lvl", cx_lvls, 16, &cx_cnt);
-	addrs[1] = hakios_cmd_db_levels(db, CMD_DB_SIZE, "mss.lvl", mss_lvls, 16, &mss_cnt);
-	if (addrs[0] == 0 || addrs[1] == 0 || cx_cnt == 0 || mss_cnt == 0) {
+	uint32_t a_cx = hakios_cmd_db_levels(db, CMD_DB_SIZE, "cx.lvl", cx_lvls, 16, &cx_cnt);
+	uint32_t a_mx = hakios_cmd_db_levels(db, CMD_DB_SIZE, "mx.lvl", mx_lvls, 16, &mx_cnt);
+	uint32_t a_mss = hakios_cmd_db_levels(db, CMD_DB_SIZE, "mss.lvl", mss_lvls, 16, &mss_cnt);
+	if (a_cx == 0 || a_mss == 0 || cx_cnt == 0 || mss_cnt == 0) {
 		return false;
 	}
+	addrs[n] = a_cx;
 	for (unsigned i = 0; i < cx_cnt; i++) {
-		data[0] = i;
+		data[n] = i;
 		if (cx_lvls[i] >= cx_lvl) {
 			break;
 		}
 	}
+	n++;
+	if (a_mx != 0 && mx_cnt != 0) {
+		addrs[n] = a_mx;
+		for (unsigned i = 0; i < mx_cnt; i++) {
+			data[n] = i;
+			if (mx_lvls[i] >= mx_lvl) {
+				break;
+			}
+		}
+		n++;
+	}
+	addrs[n] = a_mss;
 	for (unsigned i = 0; i < mss_cnt; i++) {
-		data[1] = i;
+		data[n] = i;
 		if (mss_lvls[i] >= mss_lvl) {
 			break;
 		}
 	}
+	n++;
 	need(&rsc);
 	hakios_rpmh_lock();
-	err = hakios_rpmh_send_rsc(rsc.base, b->rpmh.tcs_offset, addrs, data, 2);
+	err = hakios_rpmh_send_rsc(rsc.base, b->rpmh.tcs_offset, addrs, data, n);
 	hakios_rpmh_unlock();
 	return err == NULL;
 }
@@ -797,11 +813,11 @@ mpss_sm8735_thread(__unused void *arg, __unused wait_result_t w)
 	 * Wait for both Wi-Fi and ADSP to finish before MPSS touches TrustZone/AOP!
 	 */
 	if (last_step != 0) {
-		tell("mpss: waiting for Wi-Fi and ADSP step 7 before starting SM8735 modem\n");
+		tell("mpss: waiting for Wi-Fi and ADSP step 10 before starting SM8735 modem\n");
 		for (unsigned s = 0; s < 75 && !adsp_step7_done; s++) {
 			sleep_ms(1000);
 		}
-		sleep_ms(500);
+		sleep_ms(1000);
 	} else {
 		sleep_ms(20000);
 	}
@@ -825,8 +841,8 @@ mpss_sm8735_thread(__unused void *arg, __unused wait_result_t w)
 	}
 	tell("mpss: SM8735 booting modem (mpss=1 / cell=1)\n");
 	(void)mpss_sm8735_assign(0x84a00000ull, 0x3700000ull);
-	if (!mpss_sm8735_rails(384, 320)) {
-		tell("mpss: rails(384, 320) FAILED\n");
+	if (!mpss_sm8735_rails(384, 384, 320)) {
+		tell("mpss: rails(384, 384, 320) FAILED\n");
 	}
 	if (!mailbox_send("{class: image, res: load_state, name: modem, val: on}")) {
 		sleep_ms(100);
@@ -851,13 +867,24 @@ mpss_sm8735_thread(__unused void *arg, __unused wait_result_t w)
 	}
 	for (unsigned attempt = 1; attempt <= 3; attempt++) {
 		if (attempt > 1) {
-			uint64_t ans = ~0ull;
-			tell("mpss: no READY after 10 s: retrying SM8735 modem boot (attempt %u/3)\n", attempt);
-			(void)hakios_scm_call(SCM_PAS_SHUTDOWN | SCM_64 | SCM_SIP, SCM_ONE_VALUE, MPSS_SM8735_PAS, 0, 0, &ans);
-			(void)hakios_scm_call(SCM_PAS_SHUTDOWN | SCM_64 | SCM_SIP, SCM_ONE_VALUE, MPSS_SM8735_DTB_PAS, 0, 0, &ans);
-			sleep_ms(300);
-			(void)mpss_sm8735_rails(384, 320);
+			uint64_t ans1 = ~0ull, ans2 = ~0ull;
+			uint32_t sfr_sz = 0, sfr_at = mpss_smem_item(417u, &sfr_sz);
+			if (sfr_at != 0 && sfr_sz > 0) {
+				char sfr[128] = { 0 };
+				uint32_t n = sfr_sz < sizeof(sfr) - 1 ? sfr_sz : (uint32_t)(sizeof(sfr) - 1);
+				if (smem_peek(sfr_at, sfr, n) && sfr[0] != 0) {
+					tell("mpss: SFR(417): %.120s\n", sfr);
+				}
+			}
+			tell("mpss: no READY after 10 s (item435=%#x): retrying SM8735 modem boot (attempt %u/3)\n", at, attempt);
+			(void)hakios_scm_call(SCM_PAS_SHUTDOWN | SCM_64 | SCM_SIP, SCM_ONE_VALUE, MPSS_SM8735_PAS, 0, 0, &ans1);
+			(void)hakios_scm_call(SCM_PAS_SHUTDOWN | SCM_64 | SCM_SIP, SCM_ONE_VALUE, MPSS_SM8735_DTB_PAS, 0, 0, &ans2);
+			(void)mailbox_send("{class: image, res: load_state, name: modem, val: off}");
+			sleep_ms(500);
+			(void)mpss_sm8735_rails(384, 384, 320);
 			(void)mailbox_send("{class: image, res: load_state, name: modem, val: on}");
+			(void)mpss_sm8735_our_item();
+			at = 0;
 		}
 		if (!mpss_sm8735_load_pas("modem_dtb", MPSS_SM8735_DTB_PAS, MPSS_SM8735_DTB_MEM, MPSS_SM8735_DTB_SIZE) ||
 		    !mpss_sm8735_load_pas("modem", MPSS_SM8735_PAS, MPSS_SM8735_MEM, MPSS_SM8735_MEM_SIZE)) {
