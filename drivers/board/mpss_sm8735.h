@@ -817,7 +817,7 @@ mpss_sm8735_thread(__unused void *arg, __unused wait_result_t w)
 		for (unsigned s = 0; s < 75 && !adsp_step7_done; s++) {
 			sleep_ms(1000);
 		}
-		sleep_ms(1000);
+		sleep_ms(2000);
 	} else {
 		sleep_ms(20000);
 	}
@@ -865,7 +865,7 @@ mpss_sm8735_thread(__unused void *arg, __unused wait_result_t w)
 			hakios_mpss_ipa55_faults("after data path");
 		}
 	}
-	for (unsigned attempt = 1; attempt <= 3; attempt++) {
+	for (unsigned attempt = 1; attempt <= 5; attempt++) {
 		if (attempt > 1) {
 			uint64_t ans1 = ~0ull, ans2 = ~0ull;
 			uint32_t sfr_sz = 0, sfr_at = mpss_smem_item(417u, &sfr_sz);
@@ -876,11 +876,11 @@ mpss_sm8735_thread(__unused void *arg, __unused wait_result_t w)
 					tell("mpss: SFR(417): %.120s\n", sfr);
 				}
 			}
-			tell("mpss: no READY after 10 s (item435=%#x): retrying SM8735 modem boot (attempt %u/3)\n", at, attempt);
+			tell("mpss: no READY after 10 s (item435=%#x): retrying SM8735 modem boot (attempt %u/5)\n", at, attempt);
 			(void)hakios_scm_call(SCM_PAS_SHUTDOWN | SCM_64 | SCM_SIP, SCM_ONE_VALUE, MPSS_SM8735_PAS, 0, 0, &ans1);
 			(void)hakios_scm_call(SCM_PAS_SHUTDOWN | SCM_64 | SCM_SIP, SCM_ONE_VALUE, MPSS_SM8735_DTB_PAS, 0, 0, &ans2);
 			(void)mailbox_send("{class: image, res: load_state, name: modem, val: off}");
-			sleep_ms(500);
+			sleep_ms(800);
 			(void)mpss_sm8735_rails(384, 384, 320);
 			(void)mailbox_send("{class: image, res: load_state, name: modem, val: on}");
 			(void)mpss_sm8735_our_item();
@@ -888,7 +888,7 @@ mpss_sm8735_thread(__unused void *arg, __unused wait_result_t w)
 		}
 		if (!mpss_sm8735_load_pas("modem_dtb", MPSS_SM8735_DTB_PAS, MPSS_SM8735_DTB_MEM, MPSS_SM8735_DTB_SIZE) ||
 		    !mpss_sm8735_load_pas("modem", MPSS_SM8735_PAS, MPSS_SM8735_MEM, MPSS_SM8735_MEM_SIZE)) {
-			tell("mpss: SM8735 modem failed to start (attempt %u/3)\n", attempt);
+			tell("mpss: SM8735 modem failed to start (attempt %u/5)\n", attempt);
 			continue;
 		}
 		mpss_sm8735_tz_over = true;
@@ -924,7 +924,7 @@ mpss_sm8735_thread(__unused void *arg, __unused wait_result_t w)
 			sleep_ms(20);
 		}
 	}
-	tell("mpss: no READY from SM8735 modem after 3 attempts\n");
+	tell("mpss: no READY from SM8735 modem after 5 attempts\n");
 	hakios_mpss_state = -1;
 	mpss_sm8735_tz_over = true;
 	thread_terminate(current_thread());

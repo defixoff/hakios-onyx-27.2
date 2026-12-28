@@ -27,18 +27,18 @@
 #import <sys/socket.h>
 #import <sys/un.h>
 #import <dlfcn.h>
-#import <sys/sysctl.h>
 #import <fcntl.h>
 #import <poll.h>
 #import "hakios_store_ui.h"
+#include "../common/hakios_text.h"
 
 #define INSTALLER_SOCKET "/var/run/com.ioshyper.installerd.sock"
-#define LOOKUP_COUNTRY @"ch"
 
 static void install_retry(void);        /* the 429 retry for the catalog (below, before GET) */
-#define ITEMS_KEY @"HakiosStoreItems"      /* App Store defaults: bundle ID -> item ID ("" = not in the store) */
+#define ITEMS_KEY @"HakiosStoreItems2"      /* App Store defaults: bundle ID -> item ID ("" = not in the store) */
 
 #define STATUS_INSTALLED   0x4ULL
+#define STATUS_UPDATE      0x8ULL           /* -[ASDApp isUpdateAvailable] is this bit */
 #define STATUS_PLACEHOLDER 0x80ULL
 #define STATUS_STORE_APP   0x100ULL
 
@@ -177,7 +177,7 @@ hakios_installer_talk(NSString *request, void (^line)(NSString *), void (^finish
 			err = errno;
 		}
 		if (s < 0 || err != 0) {
-			failure = [NSString stringWithFormat:@"The installer cannot be reached (%s)", strerror(err)];
+			failure = [NSString stringWithFormat:HTEXT(@"无法连接安装服务 (%s)", @"Could not reach the installer (%s)"), strerror(err)];
 			say_get(@"%@: %@", verb, failure);
 			if (s >= 0) {
 				close(s);
@@ -291,6 +291,27 @@ app_record(NSString *bid)
 	    sel_registerName("initWithBundleIdentifier:allowPlaceholder:error:"), bid, NO, &e);
 }
 
+/* Apple's public record of the installed apps (look_for_updates), and whether it has a later version than INSTALLED for this iOS */
+static NSMutableDictionary<NSString *, NSDictionary *> *in_store;
+
+static BOOL
+is_newer(NSString *bid, NSString *installed)
+{
+	NSDictionary *app;
+
+	@synchronized (running) {
+		app = in_store[bid];
+	}
+	NSString *latest = app[@"version"], *needs = app[@"minimumOsVersion"];
+
+	if (![latest isKindOfClass:NSString.class] || ![installed isKindOfClass:NSString.class] || installed.length == 0) return NO;
+	if ([needs isKindOfClass:NSString.class] &&
+	    [needs compare:UIDevice.currentDevice.systemVersion options:NSNumericSearch] == NSOrderedDescending) {
+		return NO;
+	}
+	return [latest compare:installed options:NSNumericSearch] == NSOrderedDescending;
+}
+
 static id
 make_app(NSString *bid, NSString *item, NSString *name, unsigned long long status, NSProgress *progress)
 {
@@ -309,6 +330,11 @@ make_app(NSString *bid, NSString *item, NSString *name, unsigned long long statu
 		set_value(a, @"executablePath", [(NSURL *)value_of(rec, @"executableURL") path]);
 		set_value(a, @"bundleShortVersion", value_of(rec, @"shortVersionString"));
 		set_value(a, @"bundleVersion", value_of(rec, @"exactBundleVersion") ?: value_of(rec, @"bundleVersion"));
+		if (item.length && is_newer(bid, value_of(rec, @"shortVersionString"))) {
+			((void (*)(id, SEL, unsigned long long))objc_msgSend)(a, sel_registerName("setStatus:"), status | STATUS_UPDATE);
+			set_value(a, @"updateBuyParams", [NSString stringWithFormat:
+			    @"productType=C&price=0&salableAdamId=%@&pricingParameters=SWUPD&pg=default", item]);
+		}
 		if (name.length == 0) {
 			name = value_of(rec, @"localizedName");
 		}
@@ -719,6 +745,34 @@ w_q_init(id self, SEL cmd, id data)
 	return q;
 }
 
+/*
+ * (12-25) The first appstored after a start often never answers the question for app updates ({TRUEPREDICATE}, asked by the
+ * account page before it draws anything: a minute of white, until Apple's own time limit). A second appstored answers in
+ * milliseconds. So the App Store hears "no updates" after 2 s, and an appstored still silent after 4 s is ended once
+ * (KICKSTORE: launchd starts it again, the queries reload by themselves). Never while one of our installs runs.
+ */
+static void
+restart_silent_appstored(void)
+{
+	static int once;
+	BOOL busy;
+
+	@synchronized (running) {
+		busy = running.count != 0;
+	}
+	if (busy || __sync_lock_test_and_set(&once, 1)) {
+		return;
+	}
+	say_get(@"appstored has not answered the updates query for 4 s: restarting it");
+	hakios_installer_talk(@"KICKSTORE", ^(NSString *answer) {
+		say_get(@"updates query: KICKSTORE: %@", answer);
+	}, ^(NSString *unreachable) {
+		if (unreachable != nil) {
+			say_get(@"updates query: KICKSTORE: installerd unreachable: %@", unreachable);
+		}
+	});
+}
+
 static void
 w_q_execute(id self, SEL cmd, id handler)
 {
@@ -738,7 +792,8 @@ w_q_execute(id self, SEL cmd, id handler)
 		void (^orig)(id, id) = handler;
 		id q = self;
 		NSString *text = query_text(q);
-		__block int answered = 0;
+		__block int answered = 0, came = 0;
+		BOOL updates = [text containsString:@"{TRUEPREDICATE}"];
 
 		if ([text containsString:@"storeItemID IN"] || [text containsString:@"bundleID IN"]) {
 			int added = 0;
@@ -757,15 +812,23 @@ w_q_execute(id self, SEL cmd, id handler)
 				return;
 			}
 			m = merge(@[], q, &added);
-			if (added > 0 && !__sync_lock_test_and_set(&answered, 1)) {
+			if ((added > 0 || updates) && !__sync_lock_test_and_set(&answered, 1)) {
 				orig(m, nil);
 			}
 		});
+		if (updates) {
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+				if (!came) {
+					restart_silent_appstored();
+				}
+			});
+		}
 		old_q_execute(self, cmd, ^(id apps, id error) {
 			NSArray *real = [apps isKindOfClass:NSArray.class] ? apps : @[];
 			int added = 0;
 			NSArray *m;
 
+			came = 1;
 			hook_observer(q);
 			objc_setAssociatedObject(q, &real_key, real, OBJC_ASSOCIATION_RETAIN);
 			m = merge(real, q, &added);
@@ -881,25 +944,71 @@ w_launch_h(id self, SEL cmd, id app, id handler)
 
 /* ---- the apps installed before: which of them are store apps, and their item IDs */
 
+/*
+ * Apple's public lookup answers for one country's store: the phone's region first, then the United States, then China, until WANTED
+ * apps are found. (It was China's alone: an app not sold there had no size, so its ring stood still, and no item ID.) An answer
+ * that does not come within LIMIT seconds ends it. DONE gets what was found, nil when nothing answered.
+ */
+static void
+lookup_next(NSURLSession *session, NSString *query, NSArray<NSString *> *countries, NSMutableDictionary *found, NSUInteger wanted,
+    void (^done)(NSArray<NSDictionary *> *apps, NSError *e))
+{
+	NSURL *u = [NSURL URLWithString:[NSString stringWithFormat:@"https://itunes.apple.com/lookup?%@&country=%@", query, countries[0]]];
+
+	[[session dataTaskWithURL:u completionHandler:^(NSData *data, NSURLResponse *r, NSError *e) {
+		NSDictionary *j = data != nil ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+		NSArray *results = [j isKindOfClass:NSDictionary.class] ? j[@"results"] : nil;
+		BOOL answered = [results isKindOfClass:NSArray.class];
+
+		(void)r;
+		for (NSDictionary *one in answered ? results : @[]) {
+			NSString *bid = [one isKindOfClass:NSDictionary.class] ? one[@"bundleId"] : nil;
+
+			if ([bid isKindOfClass:NSString.class] && found[bid] == nil) {
+				found[bid] = one;
+			}
+		}
+		if (answered && found.count < wanted && countries.count > 1) {
+			lookup_next(session, query, [countries subarrayWithRange:NSMakeRange(1, countries.count - 1)], found, wanted, done);
+			return;
+		}
+		done(answered || found.count ? found.allValues : nil, e);
+		[session finishTasksAndInvalidate];
+	}] resume];
+}
+
+static void
+lookup_apps(NSString *query, NSUInteger wanted, NSTimeInterval limit, void (^done)(NSArray<NSDictionary *> *apps, NSError *e))
+{
+	NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+	NSMutableOrderedSet<NSString *> *countries = [NSMutableOrderedSet orderedSet];
+	NSString *here = NSLocale.currentLocale.countryCode.lowercaseString;
+
+	if (here.length == 2) {
+		[countries addObject:here];
+	}
+	[countries addObjectsFromArray:@[ @"us", @"cn" ]];
+	cfg.timeoutIntervalForRequest = cfg.timeoutIntervalForResource = limit;
+	lookup_next([NSURLSession sessionWithConfiguration:cfg], query, countries.array, [NSMutableDictionary dictionary], wanted, done);
+}
+
 static void
 lookup_items(NSArray<NSString *> *bids, void (^done)(NSDictionary *found))
 {
 	NSString *list = [bids componentsJoinedByString:@","];
-	NSURL *u = [NSURL URLWithString:[NSString stringWithFormat:@"https://itunes.apple.com/lookup?bundleId=%@&country=%@",
-	    [list stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLQueryAllowedCharacterSet], LOOKUP_COUNTRY]];
+	NSString *query = [@"bundleId=" stringByAppendingString:
+	    [list stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLQueryAllowedCharacterSet]];
 
-	[[NSURLSession.sharedSession dataTaskWithURL:u completionHandler:^(NSData *data, NSURLResponse *r, NSError *e) {
-		NSDictionary *j = data != nil ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
-		NSArray *results = [j isKindOfClass:NSDictionary.class] ? j[@"results"] : nil;
+	lookup_apps(query, bids.count, 30, ^(NSArray<NSDictionary *> *results, NSError *e) {
 		NSMutableDictionary *found = [NSMutableDictionary dictionary];
 
-		if (![results isKindOfClass:NSArray.class]) {
+		if (results == nil) {
 			say_get(@"lookup of %lu bundle(s) failed: %@", (unsigned long)bids.count, e.localizedDescription ?: @"no answer");
 			done(nil);
 			return;
 		}
 		for (NSDictionary *one in results) {
-			if ([one isKindOfClass:NSDictionary.class] && [one[@"bundleId"] isKindOfClass:NSString.class] && one[@"trackId"]) {
+			if (one[@"trackId"]) {
 				found[one[@"bundleId"]] = [one[@"trackId"] description];
 			}
 		}
@@ -909,7 +1018,47 @@ lookup_items(NSArray<NSString *> *bids, void (^done)(NSDictionary *found))
 			}
 		}
 		done(found);
-	}] resume];
+	});
+}
+
+static void sync_installed(NSString *why);
+
+/* the store's versions of BIDS, at most every 30 minutes; THEN runs when one of them is newer than what is installed */
+static void
+look_for_updates(NSArray<NSString *> *bids, dispatch_block_t then)
+{
+	static uint64_t last;
+	uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+
+	@synchronized (running) {
+		if (bids.count == 0 || (last != 0 && now - last < 1800 * NSEC_PER_SEC)) return;
+		last = now;
+	}
+	NSString *query = [@"bundleId=" stringByAppendingString: [[bids componentsJoinedByString:@","]
+	    stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLQueryAllowedCharacterSet]];
+
+	lookup_apps(query, bids.count, 30, ^(NSArray<NSDictionary *> *results, NSError *e) {
+		NSMutableDictionary *found = [NSMutableDictionary dictionary];
+		int n = 0;
+
+		for (NSDictionary *one in results) {
+			if ([one[@"bundleId"] isKindOfClass:NSString.class]) found[one[@"bundleId"]] = one;
+		}
+		@synchronized (running) {
+			if (results == nil) last = 0;
+			else in_store = found;
+		}
+		for (NSString *bid in found) {
+			NSString *have = value_of(app_record(bid), @"shortVersionString");
+
+			if (is_newer(bid, have)) {
+				n++;
+				say_get(@"update: %@ %@ -> %@", bid, have, found[bid][@"version"]);
+			}
+		}
+		say_get(@"updates: %d of %lu apps, %lu found in the store", n, (unsigned long)bids.count, (unsigned long)found.count);
+		if (n > 0) then();
+	});
 }
 
 static void
@@ -970,6 +1119,9 @@ sync_installed(NSString *why)
 			}
 			state_say(@"installed store apps (%@): %d of %lu user apps", why, n, (unsigned long)user.count);
 			push_state(why);
+			look_for_updates(made.allKeys, ^{
+				sync_installed(@"updates");
+			});
 		};
 		if (unknown.count == 0) {
 			apply(items);
@@ -1127,17 +1279,63 @@ static int auth_diag_lines;
 		}
 	} @catch (id e) {
 	}
+	/*
+	 * The China store's pages (Today, charts, search, descriptions) in Simplified Chinese on a Chinese phone. No other store's:
+	 * one that has no Chinese answers in its own first language (the Swiss store in German, whatever the phone's language).
+	 */
+	NSString *front = [m valueForHTTPHeaderField:@"X-Apple-Store-Front"], *path = m.URL.path ?: @"";
+
+	if (hakios_text_chinese() && ([path containsString:@"/cn/"] || [path hasSuffix:@"/cn"] || [front hasPrefix:@"143465-"])) {
+		NSURLComponents *comps = [NSURLComponents componentsWithURL:m.URL resolvingAgainstBaseURL:NO];
+		if (comps != nil) {
+			NSMutableArray<NSURLQueryItem *> *items = comps.queryItems != nil ? [comps.queryItems mutableCopy] : [NSMutableArray array];
+			BOOL foundL = NO, changed = NO;
+			for (NSUInteger i = 0; i < items.count; i++) {
+				NSURLQueryItem *it = items[i];
+				if ([it.name isEqualToString:@"l"]) {
+					foundL = YES;
+					NSString *v = it.value ?: @"";
+					if (v.length == 0 || [v hasPrefix:@"en"] || [v hasPrefix:@"EN"]) {
+						items[i] = [NSURLQueryItem queryItemWithName:@"l" value:@"zh-Hans-CN"];
+						changed = YES;
+					}
+				}
+			}
+			if (!foundL && ([comps.path containsString:@"/cn/"] || [comps.path hasSuffix:@"/cn"])) {
+				[items addObject:[NSURLQueryItem queryItemWithName:@"l" value:@"zh-Hans-CN"]];
+				changed = YES;
+			}
+			if (changed) {
+				comps.queryItems = items;
+				if (comps.URL != nil) {
+					m.URL = comps.URL;
+				}
+			}
+		}
+		NSString *al = [m valueForHTTPHeaderField:@"Accept-Language"];
+		if (al == nil || [al rangeOfString:@"zh" options:NSCaseInsensitiveSearch].location == NSNotFound) {
+			[m setValue:@"zh-Hans-CN,zh-Hans;q=0.9" forHTTPHeaderField:@"Accept-Language"];
+		}
+		NSString *sf = [m valueForHTTPHeaderField:@"X-Apple-Store-Front"];
+		if (sf != nil && [sf hasPrefix:@"143465-"] && ![sf hasPrefix:@"143465-19,"]) {
+			NSRange sp = [sf rangeOfString:@" "];
+			NSString *tail = sp.location != NSNotFound ? [sf substringFromIndex:sp.location] : @"";
+			[m setValue:[@"143465-19,29" stringByAppendingString:tail] forHTTPHeaderField:@"X-Apple-Store-Front"];
+		}
+	}
 	if (_tries == 0 && auth_diag_lines < 40) {
 		auth_diag_lines++;
 		NSString *auth = [m valueForHTTPHeaderField:@"Authorization"];
+		NSString *al = [m valueForHTTPHeaderField:@"Accept-Language"] ?: @"(nil)";
+		NSString *sf = [m valueForHTTPHeaderField:@"X-Apple-Store-Front"] ?: @"(nil)";
 		if (auth == nil) {
-			say_get(@"authdiag: %@ -- NO Authorization header", self.request.URL.path);
+			say_get(@"authdiag: %@ -- NO Authorization header al=%@ sf=%@", m.URL.path, al, sf);
 		} else {
 			NSString *tok = [auth hasPrefix:@"Bearer "] ? [auth substringFromIndex:7] : auth;
 			NSArray *ps = [tok componentsSeparatedByString:@"."];
 			NSString *shown = ps.count >= 2 ? [NSString stringWithFormat:@"%@.%@.<sig>", ps[0], ps[1]] : @"(not-jwt)";
-			say_get(@"authdiag: %@ -- len %lu jwt %@ hdrs [%@]", self.request.URL.path,
-			    (unsigned long)tok.length, shown, [[m.allHTTPHeaderFields allKeys] componentsJoinedByString:@","]);
+			say_get(@"authdiag: %@?%@ -- len %lu jwt %@ al=%@ sf=%@", m.URL.path,
+			    m.URL.query ?: @"", (unsigned long)tok.length, shown, al, sf);
 		}
 	}
 	_tries++;
@@ -1277,21 +1475,11 @@ run_get(NSString *bid, NSString *item, NSString *name)
 	 * (a167) the size first: without it installerd's download part stays at 5 % ("GET BID 0"), and the ring with it.
 	 * Apple's public lookup has fileSizeBytes; no answer within 6 s = go without.
 	 */
-	NSURL *lookup = [NSURL URLWithString:item.length
-	    ? [NSString stringWithFormat:@"https://itunes.apple.com/lookup?id=%@&country=%@", item, LOOKUP_COUNTRY]
-	    : [NSString stringWithFormat:@"https://itunes.apple.com/lookup?bundleId=%@&country=%@", bid, LOOKUP_COUNTRY]];
-	NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-
-	cfg.timeoutIntervalForRequest = 6;
-	cfg.timeoutIntervalForResource = 6;
-	[[[NSURLSession sessionWithConfiguration:cfg] dataTaskWithURL:lookup completionHandler:^(NSData *data, NSURLResponse *r, NSError *e) {
-		NSDictionary *j = data != nil ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
-		NSArray *results = [j isKindOfClass:NSDictionary.class] ? j[@"results"] : nil;
-		NSDictionary *first = [results isKindOfClass:NSArray.class] && results.count ? results[0] : nil;
-		id bytes = [first isKindOfClass:NSDictionary.class] ? first[@"fileSizeBytes"] : nil;
+	lookup_apps([NSString stringWithFormat:item.length ? @"id=%@" : @"bundleId=%@", item.length ? item : bid], 1, 6,
+	    ^(NSArray<NSDictionary *> *results, NSError *e) {
+		id bytes = results.firstObject[@"fileSizeBytes"];
 		long long size = [bytes respondsToSelector:@selector(longLongValue)] ? [bytes longLongValue] : 0;
 
-		(void)r;
 		say_get(@"%@ (%@, item %@, %lld bytes%@) -> installerd", bid, label, item ?: @"-", size,
 		    e != nil ? @", size lookup failed" : @"");
 		hakios_installer_talk([NSString stringWithFormat:@"GET %@ %lld", bid, size], ^(NSString *line) {
@@ -1365,33 +1553,28 @@ run_get(NSString *bid, NSString *item, NSString *name)
 		if ([why isEqualToString:@"needlogin"]) {
 			hakios_account_present_signin();
 		} else if (why != nil) {
-			hakios_alert([NSString stringWithFormat:@"Couldn’t get “%@”", label], why);
+			hakios_alert([NSString stringWithFormat:HTEXT(@"无法获取“%@”", @"Couldn’t Get “%@”"), label], why);
 		}
 	});
-	}] resume];
+	});
 }
 
 /* the item ID or the bundle ID may be missing: Apple's public lookup has the other */
 static void
 get_item(NSString *item, NSString *name)
 {
-	NSURL *u = [NSURL URLWithString:[NSString stringWithFormat:@"https://itunes.apple.com/lookup?id=%@&country=%@",
-	    item, LOOKUP_COUNTRY]];
-
-	[[NSURLSession.sharedSession dataTaskWithURL:u completionHandler:^(NSData *data, NSURLResponse *r, NSError *e) {
-		NSDictionary *j = data != nil ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
-		NSArray *results = [j isKindOfClass:NSDictionary.class] ? j[@"results"] : nil;
-		NSDictionary *first = [results isKindOfClass:NSArray.class] && results.count ? results[0] : nil;
-		NSString *bid = [first isKindOfClass:NSDictionary.class] ? first[@"bundleId"] : nil;
+	lookup_apps([@"id=" stringByAppendingString:item], 1, 30, ^(NSArray<NSDictionary *> *results, NSError *e) {
+		NSDictionary *first = results.firstObject;
+		NSString *bid = first[@"bundleId"];
 
 		if (![bid isKindOfClass:NSString.class] || bid.length == 0) {
 			say_get(@"item %@: no bundle ID from the lookup (%@)", item, e.localizedDescription ?: @"empty answer");
-			hakios_alert([NSString stringWithFormat:@"Couldn’t get “%@”", name.length ? name : item],
-			    @"This app was not found in the store.");
+			hakios_alert([NSString stringWithFormat:HTEXT(@"无法获取“%@”", @"Couldn’t Get “%@”"), name.length ? name : item],
+			    HTEXT(@"在商店中未找到此应用。", @"This app was not found in the store."));
 			return;
 		}
 		run_get(bid, item, name.length ? name : first[@"trackName"]);
-	}] resume];
+	});
 }
 
 static void
@@ -1442,7 +1625,7 @@ take_one(id purchase)
 		get_item(item, name);
 	} else {
 		say_get(@"nothing to get from %@", [purchase description]);
-		hakios_alert(@"Couldn’t get this app", @"The App Store did not say which app it is.");
+		hakios_alert(HTEXT(@"无法获取此应用", @"Couldn’t Get This App"), HTEXT(@"App Store 未返回该应用的标识信息。", @"The App Store did not say which app this is."));
 	}
 }
 
@@ -1591,9 +1774,8 @@ watch_main(void)
  * subscription is ever made up. (The blocks' types are those in AppStoreKit's own block signatures: v32@?0@"NSArray"8B16B20
  * @"NSError"24 and v28@?0@"NSArray"8B16@"NSError"20.)
  */
-#define ARCADE_WAIT_MS          1500    /* for appstored's answer (one from its own file takes a few ms); the tab itself gives
-                                         * up after 6 to 12 s in all (menu131, where this was 6 s for each question) */
-#define ARCADE_WAIT_AGAIN_MS    200     /* an appstored that has left one question unanswered leaves the next ones too */
+#define ARCADE_WAIT_MS          100     /* fast-fail Arcade check: appstored cannot answer here, avoid 1.5s white-screen stall */
+#define ARCADE_WAIT_AGAIN_MS    50      /* subsequent Arcade checks fail fast too */
 
 #define ARCADE_NO_ANSWER        @"no answer in time"
 
@@ -1728,17 +1910,7 @@ try_install(void)
 	}
 	installed = true;
 	install_state_hooks();
-	/* (onyx, 12-21: upstream 75823d1) boot-arg store_arcade=0: appstored's questions left as before */
-	{
-		char args[1024] = "";
-		size_t size = sizeof(args) - 1;
-
-		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "store_arcade=0") != NULL) {
-			say_get(@"Arcade: left as before (store_arcade=0)");
-		} else {
-			say_get(@"Arcade: %d of 4 questions about subscriptions taken", install_arcade());
-		}
-	}
+	say_get(@"Arcade: %d of 4 questions about subscriptions taken", install_arcade());
 	for (size_t i = 0; i < sizeof(m) / sizeof(m[0]); i++) {
 		Method method = class_getInstanceMethod(manager, sel_registerName(m[i].sel));
 
@@ -1764,6 +1936,120 @@ image_added(const struct mach_header *mh, intptr_t slide)
 	try_install();
 }
 
+static void (*old_bar_item_set_title)(id, SEL, NSString *);
+static void (*old_tab_set_title)(id, SEL, NSString *);
+static void (*old_label_set_text)(id, SEL, NSString *);
+static void (*old_label_set_attr)(id, SEL, NSAttributedString *);
+static void (*old_button_set_title)(id, SEL, NSString *, UIControlState);
+
+static NSString *
+zh_store_term(NSString *s)
+{
+	if (s == nil || s.length == 0 || s.length > 22) {
+		return s;
+	}
+	static NSDictionary<NSString *, NSString *> *map;
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		map = @{
+			@"Get": @"获取",
+			@"GET": @"获取",
+			@"Open": @"打开",
+			@"OPEN": @"打开",
+			@"Update": @"更新",
+			@"UPDATE": @"更新",
+			@"In-App Purchases": @"App 内购买项目",
+			@"Today": @"今日",
+			@"Games": @"游戏",
+			@"Apps": @"应用",
+			@"Updates": @"更新",
+			@"Search": @"搜索",
+		};
+	});
+	NSString *hit = map[s];
+	return hit != nil ? hit : s;
+}
+
+static void
+zh_bar_item_set_title(id self, SEL _cmd, NSString *title)
+{
+	old_bar_item_set_title(self, _cmd, zh_store_term(title));
+}
+
+static void
+zh_tab_set_title(id self, SEL _cmd, NSString *title)
+{
+	old_tab_set_title(self, _cmd, zh_store_term(title));
+}
+
+static void
+zh_label_set_text(id self, SEL _cmd, NSString *text)
+{
+	old_label_set_text(self, _cmd, zh_store_term(text));
+}
+
+static void
+zh_label_set_attr(id self, SEL _cmd, NSAttributedString *attr)
+{
+	if (attr != nil && attr.length > 0 && attr.length <= 22) {
+		NSString *orig = attr.string;
+		NSString *mapped = zh_store_term(orig);
+		if (mapped != orig && ![mapped isEqualToString:orig]) {
+			NSMutableAttributedString *m = [attr mutableCopy];
+			[m replaceCharactersInRange:NSMakeRange(0, attr.length) withString:mapped];
+			old_label_set_attr(self, _cmd, m);
+			return;
+		}
+	}
+	old_label_set_attr(self, _cmd, attr);
+}
+
+static void
+zh_button_set_title(id self, SEL _cmd, NSString *title, UIControlState state)
+{
+	old_button_set_title(self, _cmd, zh_store_term(title), state);
+}
+
+static void
+install_zh_ui_hooks(void)
+{
+	int hooked = 0;
+	Method m;
+	Class barCls = objc_getClass("UIBarItem");
+	if (barCls != Nil && (m = class_getInstanceMethod(barCls, @selector(setTitle:))) != NULL) {
+		old_bar_item_set_title = (void (*)(id, SEL, NSString *))method_getImplementation(m);
+		method_setImplementation(m, (IMP)zh_bar_item_set_title);
+		hooked++;
+	}
+	Class tabCls = objc_getClass("UITab");
+	if (tabCls != Nil && (m = class_getInstanceMethod(tabCls, @selector(setTitle:))) != NULL) {
+		const char *enc = method_getTypeEncoding(m);
+		if (enc != NULL && strcmp(enc, "v24@0:8@16") == 0) {
+			old_tab_set_title = (void (*)(id, SEL, NSString *))method_getImplementation(m);
+			method_setImplementation(m, (IMP)zh_tab_set_title);
+			hooked++;
+		}
+	}
+	Class lblCls = objc_getClass("UILabel");
+	if (lblCls != Nil && (m = class_getInstanceMethod(lblCls, @selector(setText:))) != NULL) {
+		old_label_set_text = (void (*)(id, SEL, NSString *))method_getImplementation(m);
+		method_setImplementation(m, (IMP)zh_label_set_text);
+		hooked++;
+	}
+	if (lblCls != Nil && (m = class_getInstanceMethod(lblCls, @selector(setAttributedText:))) != NULL) {
+		old_label_set_attr = (void (*)(id, SEL, NSAttributedString *))method_getImplementation(m);
+		method_setImplementation(m, (IMP)zh_label_set_attr);
+		hooked++;
+	}
+	Class btnCls = objc_getClass("UIButton");
+	if (btnCls != Nil && (m = class_getInstanceMethod(btnCls, @selector(setTitle:forState:))) != NULL) {
+		old_button_set_title = (void (*)(id, SEL, NSString *, UIControlState))method_getImplementation(m);
+		method_setImplementation(m, (IMP)zh_button_set_title);
+		hooked++;
+	}
+	say_get(@"UI zh-Hans fallback hooks installed (%d methods)", hooked);
+}
+
 void
 hakios_get_install(void)
 {
@@ -1771,6 +2057,10 @@ hakios_get_install(void)
 	running = [NSMutableSet set];
 	live_queries = [NSHashTable weakObjectsHashTable];
 	observer_imps = [NSMutableDictionary dictionary];
+	/* Chinese names for the few texts the store leaves in English: only on a Chinese phone */
+	if (hakios_text_chinese()) {
+		install_zh_ui_hooks();
+	}
 	/* (the watchdog's thread starts once launching is over: see install_state_hooks) */
 	dispatch_async(dispatch_get_main_queue(), ^{
 		watch_main();
@@ -1779,5 +2069,14 @@ hakios_get_install(void)
 	if (!installed) {
 		_dyld_register_func_for_add_image(image_added);
 	}
-	hakios_account_install();
+	/*
+	 * (12-25, owner) Apple's own account button, page and sign-in, with one row of ours for the key file. Ours (the button's
+	 * cover and the account sheet) only with /hakios/share/own_account_page; the sign-in page of the download tools stays
+	 * for a GET that is answered "needlogin".
+	 */
+	if (access("/hakios/share/own_account_page", F_OK) == 0) {
+		hakios_account_install();
+	} else {
+		hakios_key_install();
+	}
 }

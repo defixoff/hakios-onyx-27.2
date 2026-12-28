@@ -31,6 +31,8 @@ extern int proc_listallpids(void *buffer, int buffersize);
 extern int proc_name(int pid, void *buffer, uint32_t buffersize);
 #include <objc/message.h>
 #include <errno.h>
+#include <mach/mach_time.h>
+#include <math.h>
 #include <fcntl.h>
 #include <spawn.h>
 #include <stdatomic.h>
@@ -139,17 +141,28 @@ static int write_all(int fd, const uint8_t *p, size_t n)
 	return 0;
 }
 
-/* one entry's data (stored or deflated) to fd, streamed: 0 or -1 */
-static int unpack_data(const uint8_t *in, uint64_t csize, uint64_t usize, uint16_t method, int fd)
+/* one entry's data (stored or deflated) to fd, streamed: 0 or -1. Runs on several threads at once, so the buffer is the
+   call's own: a shared one mixed the entries' data, and apps were installed with damaged files (ldid then crashed on some).
+   The data is checked against the zip's CRC-32. */
+#define UNPACK_BUF ((size_t)1 << 18)
+static int unpack_data(const uint8_t *in, uint64_t csize, uint64_t usize, uint16_t method, uint32_t want, int fd)
 {
+	uLong crc = crc32(0, NULL, 0);
 	if (method == 0) {
-		return csize == usize ? write_all(fd, in, (size_t)csize) : -1;
+		if (csize != usize) return -1;
+		for (uint64_t at = 0; at < csize;) {
+			uInt k = csize - at > (1u << 30) ? (1u << 30) : (uInt)(csize - at);
+			crc = crc32(crc, in + at, k);
+			at += k;
+		}
+		return (uint32_t)crc == want ? write_all(fd, in, (size_t)csize) : -1;
 	}
 	if (method != 8) return -1;
-	static uint8_t out[1 << 18];
+	uint8_t *out = malloc(UNPACK_BUF);
+	if (out == NULL) return -1;
 	z_stream s;
 	memset(&s, 0, sizeof s);
-	if (inflateInit2(&s, -15) != Z_OK) return -1;
+	if (inflateInit2(&s, -15) != Z_OK) { free(out); return -1; }
 	uint64_t left = csize;
 	int r = Z_OK;
 	while (r != Z_STREAM_END) {
@@ -161,15 +174,17 @@ static int unpack_data(const uint8_t *in, uint64_t csize, uint64_t usize, uint16
 			left -= chunk;
 		}
 		s.next_out = out;
-		s.avail_out = sizeof out;
+		s.avail_out = (uInt)UNPACK_BUF;
 		r = inflate(&s, Z_NO_FLUSH);
 		if (r != Z_OK && r != Z_STREAM_END) break;
-		if (write_all(fd, out, sizeof out - s.avail_out) != 0) { r = Z_ERRNO; break; }
+		crc = crc32(crc, out, (uInt)(UNPACK_BUF - s.avail_out));
+		if (write_all(fd, out, UNPACK_BUF - s.avail_out) != 0) { r = Z_ERRNO; break; }
 		if (r == Z_OK && s.avail_in == 0 && left == 0 && s.avail_out != 0) { r = Z_DATA_ERROR; break; }  /* input ended early */
 	}
 	uint64_t total = s.total_out;
 	inflateEnd(&s);
-	return r == Z_STREAM_END && total == usize ? 0 : -1;
+	free(out);
+	return r == Z_STREAM_END && total == usize && (uint32_t)crc == want ? 0 : -1;
 }
 
 /* the whole IPA into `dest` (central directory, ZIP64; stored or deflated; Unix modes; symbolic links made last, relative
@@ -196,6 +211,7 @@ static long zip_extract(NSString *path, NSString *dest)
 	typedef struct {
 		uint64_t data, csize, usize;
 		uint16_t method;
+		uint32_t crc;
 		mode_t mode;
 		const char *outPath;
 		const char *entryName;
@@ -223,7 +239,7 @@ static long zip_extract(NSString *path, NSString *dest)
 		uint16_t made = zr_le16(z + p + 4), flags = zr_le16(z + p + 8), method = zr_le16(z + p + 10);
 		uint16_t nlen = zr_le16(z + p + 28), xlen = zr_le16(z + p + 30), clen = zr_le16(z + p + 32);
 		uint64_t csize = zr_le32(z + p + 20), usize = zr_le32(z + p + 24), local = zr_le32(z + p + 42);
-		uint32_t ext = zr_le32(z + p + 38);
+		uint32_t ext = zr_le32(z + p + 38), crc = zr_le32(z + p + 16);
 		if (p + 46 + nlen + xlen > size) { why = "broken zip directory"; break; }
 		for (uint64_t x = p + 46 + nlen; x + 4 <= p + 46 + nlen + xlen;) {
 			uint16_t id = zr_le16(z + x), len = zr_le16(z + x + 2);
@@ -260,7 +276,7 @@ static long zip_extract(NSString *path, NSString *dest)
 			if (usize == 0 || usize > 1024) { why = "a strange symbolic link"; break; }
 			char tmpl[] = "/var/tmp/installerd-link-XXXXXX";
 			int t = mkstemp(tmpl);
-			if (t < 0 || unpack_data(z + data, csize, usize, method, t) != 0) { if (t >= 0) { close(t); unlink(tmpl); } why = "a symbolic link that does not unpack"; break; }
+			if (t < 0 || unpack_data(z + data, csize, usize, method, crc, t) != 0) { if (t >= 0) { close(t); unlink(tmpl); } why = "a symbolic link that does not unpack"; break; }
 			char target[1025] = { 0 };
 			pread(t, target, (size_t)usize, 0);
 			close(t);
@@ -279,7 +295,7 @@ static long zip_extract(NSString *path, NSString *dest)
 		[ownedStrings addObject:out];
 		[ownedStrings addObject:name];
 		jobs[jobCnt++] = (unpack_job_t){
-			.data = data, .csize = csize, .usize = usize, .method = method, .mode = mode,
+			.data = data, .csize = csize, .usize = usize, .method = method, .crc = crc, .mode = mode,
 			.outPath = out.fileSystemRepresentation, .entryName = name.UTF8String,
 		};
 	}
@@ -304,7 +320,7 @@ static long zip_extract(NSString *path, NSString *dest)
 							errWhy = "a file that cannot be written";
 							atomic_store(&failed, 1);
 						} else {
-							int r = unpack_data(z + jb.data, jb.csize, jb.usize, jb.method, o);
+							int r = unpack_data(z + jb.data, jb.csize, jb.usize, jb.method, jb.crc, o);
 							mode_t perm = (jb.mode & 0111) ? 0755 : 0644;
 							fchmod(o, perm);
 							close(o);
@@ -1087,6 +1103,57 @@ static int clear_model(void)
 	return 0;
 }
 
+/*
+ * KEYSTATUS / KEYSET BASE64 / KEYRESET (12-25): the key file made on the owner's Mac, from the App Store's account page. A new one, or
+ * none, ends the model made from the old one; the file replaced is kept beside it as enrollment.snapshot.old. Never logged.
+ */
+static void key_request(int s, char *line)
+{
+	NSFileManager *fm = NSFileManager.defaultManager;
+	NSString *old = [ENROLLMENT stringByAppendingString:@".old"];
+	struct stat st;
+
+	if (strcmp(line, "KEYSTATUS") == 0) {
+		if (stat(ENROLLMENT.fileSystemRepresentation, &st) == 0 && st.st_size > 0) dprintf(s, "done present %ld\n", (long)st.st_mtime);
+		else dprintf(s, "done absent\n");
+		return;
+	}
+	NSData *key = nil;
+	if (strncmp(line, "KEYSET ", 7) == 0) {
+		key = [[NSData alloc] initWithBase64EncodedString:@(line + 7) options:0];
+		memset(line, 0, strlen(line));
+		if (key.length < 64) {
+			dprintf(s, "error That is not a key file\n");
+			return;
+		}
+	}
+	(void)mkdir("/var/hakios", 0755);
+	if (stat(ENROLLMENT.fileSystemRepresentation, &st) == 0 && st.st_size > 0 && rename(ENROLLMENT.fileSystemRepresentation, old.fileSystemRepresentation) != 0) {
+		dprintf(s, "error Could not put the old key aside: %s\n", strerror(errno));
+		return;
+	}
+	if (key != nil) {
+		int fd = open(ENROLLMENT.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+		BOOL ok = fd >= 0 && write(fd, key.bytes, key.length) == (ssize_t)key.length && fsync(fd) == 0;
+
+		if (fd >= 0) close(fd);
+		if (!ok) {
+			(void)rename(old.fileSystemRepresentation, ENROLLMENT.fileSystemRepresentation);
+			dprintf(s, "error Could not write the key\n");
+			return;
+		}
+	}
+	if (key == nil) {
+		/* (an empty file, not none: a key that came with the image is put in place only where there is no file) */
+		int fd = open(ENROLLMENT.fileSystemRepresentation, O_WRONLY | O_CREAT | O_NOFOLLOW, 0600);
+
+		if (fd >= 0) close(fd);
+	}
+	[fm removeItemAtPath:MODEL_DIR error:nil];
+	say("decryption key %s", key != nil ? "placed" : "reset");
+	dprintf(s, "done\n");
+}
+
 /* run a tool with periodic progress heartbeats so UI never looks frozen; when RESULT (may be nil) appears is said in the log */
 static int run_with_progress(NSArray<NSString *> *args, NSString *logFile, NSString *tmpdir,
     int pStart, int pEnd, const char *label, NSString *result, NSString **output)
@@ -1124,6 +1191,16 @@ static BOOL have_model(void)
 	return items.count > 0;
 }
 
+/* the processor time PID has used so far, in seconds (how much of the wait before a download is work on the phone) */
+extern int proc_pid_rusage(int pid, int flavor, void *buffer);
+static double work_of(pid_t pid)
+{
+	struct { uint8_t uuid[16]; uint64_t user, system, rest[32]; } u = { 0 };
+	mach_timebase_info_data_t t = { 0 };
+	if (proc_pid_rusage(pid, 0, &u) != 0 || mach_timebase_info(&t) != 0 || t.denom == 0) return 0;
+	return (double)(u.user + u.system) * t.numer / t.denom / 1e9;
+}
+
 /* GET BUNDLEID SIZE: download, decrypt, install. SIZE (bytes, from the catalog) only scales the download's progress. */
 static int get_app(NSString *bid, long long size)
 {
@@ -1157,7 +1234,7 @@ static int get_app(NSString *bid, long long size)
 		printf("error %s\n", HTEXTC("无法启动下载工具 ipatool", "Could not start ipatool, the download tool"));
 		return 1;
 	}
-	int st = 0, last = -1;
+	int st = 0, last = -1, lead = 1;
 	for (;;) {
 		pid_t w = waitpid(pid, &st, WNOHANG);
 		if (w == pid || (w < 0 && errno != EINTR)) break;
@@ -1172,7 +1249,7 @@ static int get_app(NSString *bid, long long size)
 		double after = -began.timeIntervalSinceNow;
 		if (!first_said && got > 0) {
 			first_said = YES;
-			say("get: the store answered, first bytes after %.1f s", after);
+			say("get: the store answered, first bytes after %.1f s (%.1f s of it work)", after, work_of(pid));
 		}
 		if (parts_now) {
 			parts_seen = YES;
@@ -1182,7 +1259,9 @@ static int get_app(NSString *bid, long long size)
 			say("get: received and joined after %.1f s (%lld MB)", after, received >> 20);
 		}
 		/* (no size from the catalog: it still moves, slower and slower) */
-		int pct = size > 0 ? (int)MIN(74, 1 + got * 73 / size) : (int)(1 + 73 * got / (got + (400ll << 20)));
+		/* before the first bytes, up to 12 %, slower and slower: a ring that stands at 1 % for ten seconds looks stuck */
+		if (!first_said) lead = 1 + (int)(11 * (1 - exp(-after / 10)));
+		int pct = lead + (int)(size > 0 ? MIN(74 - lead, got * (74 - lead) / size) : (74 - lead) * got / (got + (400ll << 20)));
 		if (pct > last) {       /* (never back: joining the parts and writing the package remove files) */
 			printf("progress %d %s\n", pct, HTEXTC("正在下载", "Downloading"));
 			last = pct;
@@ -1203,9 +1282,9 @@ static int get_app(NSString *bid, long long size)
 
 	/* 2. the decryption model, the first time (from the Mac's enrollment snapshot and this IPA) */
 	if (!have_model()) {
-		if (![fm fileExistsAtPath:ENROLLMENT]) {
+		if ([[fm attributesOfItemAtPath:ENROLLMENT error:nil] fileSize] == 0) {
 			printf("error %s\n", HTEXTC("尚无解密模型：未找到 Mac 导出的 enrollment.snapshot 凭证文件",
-			    "Cannot decrypt apps yet: enrollment.snapshot, made on a Mac, was not found"));
+			    "Cannot decrypt apps yet: add enrollment.snapshot, made on a Mac, on the App Store's account page"));
 			[fm removeItemAtPath:dir error:nil];
 			return 1;
 		}
@@ -1335,6 +1414,9 @@ static void serve_one(int s)
 		int k = kick_appstored();
 		say("KICKSTORE: appstored ended (%d)", k);
 		dprintf(s, "done %d\n", k);
+		return;
+	} else if (strcmp(line, "KEYSTATUS") == 0 || strcmp(line, "KEYRESET") == 0 || strncmp(line, "KEYSET ", 7) == 0) {
+		key_request(s, line);
 		return;
 	} else if (strcmp(line, "ACCOUNT") == 0) {
 		argv[1] = "account";
