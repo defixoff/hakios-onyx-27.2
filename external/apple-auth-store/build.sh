@@ -6,7 +6,7 @@
 #   $OBJ/unixnu-anisetted                  local 127.0.0.1:6969 ADI/Anisette + FairPlay decryptor/watcher daemon
 #
 # Sources (fetched at pinned commits/hashes):
-#   - https://github.com/UniXNU/AppleAuthStore at f10880fd900804d4aa52cdf373f200eee9c682d4 (+ onyx-ios-hyper.patch)
+#   - https://github.com/UniXNU/AppleAuthStore at 6721554e9f47249c95f2895f1f7b8e636168aee5 (+ onyx-ios-hyper.patch)
 #   - https://github.com/apple-auth/apple-auth at v0.1.3 (98c862f7bebc8283a9b87f1578e703f0765dc81d) + apple-auth-store-v1-md.patch
 #   - Mbed-TLS v3.6.2 release tarball (8b54fb9bcf4d5a7078028e0520acddefb7900b3e66fec7f7175bb5b7d85ccdca)
 set -euo pipefail
@@ -22,7 +22,7 @@ RW=$EXT/redwood
 mkdir -p "$W" "$OBJ"
 AR=$LLVM/llvm-ar
 
-AAS_REV=f10880fd900804d4aa52cdf373f200eee9c682d4
+AAS_REV=6721554e9f47249c95f2895f1f7b8e636168aee5
 AA_REV=98c862f7bebc8283a9b87f1578e703f0765dc81d
 MB_VER=3.6.2
 MB_SHA=8b54fb9bcf4d5a7078028e0520acddefb7900b3e66fec7f7175bb5b7d85ccdca
